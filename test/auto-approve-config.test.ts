@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 // 配置在模块加载时读取，所以先写配置再导入执行器。
 const root = fs.mkdtempSync(path.join(testTempRoot(), 'agy-approve-'));
 const config = path.join(root, 'config.json');
-fs.writeFileSync(config, JSON.stringify({ defaultModel: 'gemini-3.8-flash-high', defaultEffort: 'high', defaultAutoApprove: false }));
+fs.writeFileSync(config, JSON.stringify({ defaultModel: 'gemini-4-hydrogen', defaultEffort: 'high', defaultAutoApprove: false }));
 process.env.ANTIGRAVITY_CONFIG_PATH = config; process.env.ANTIGRAVITY_MCP_STATE_HOME = path.join(root, 'state');
 const { executeAgy } = await import('../src/agy-executor.js');
 const { taskTracker } = await import('../src/utils/task-tracker.js');
@@ -25,11 +25,11 @@ const capturedArgs = (file: string) => JSON.parse(fs.readFileSync(file, 'utf8'))
 
 test('defaultAutoApprove is optional, defaults to true and must be boolean', () => {
   const file = path.join(root, 'variants.json');
-  fs.writeFileSync(file, JSON.stringify({ defaultModel: 'gemini-3.8-flash-high', defaultEffort: 'high' }));
+  fs.writeFileSync(file, JSON.stringify({ defaultModel: 'gemini-4-hydrogen', defaultEffort: 'high' }));
   assert(!('defaultAutoApprove' in new ConfigManager(file).getConfig()));
-  fs.writeFileSync(file, JSON.stringify({ defaultModel: 'gemini-3.8-flash-high', defaultEffort: 'high', defaultAutoApprove: false }));
+  fs.writeFileSync(file, JSON.stringify({ defaultModel: 'gemini-4-hydrogen', defaultEffort: 'high', defaultAutoApprove: false }));
   assert.equal(new ConfigManager(file).getConfig().defaultAutoApprove, false);
-  fs.writeFileSync(file, JSON.stringify({ defaultModel: 'gemini-3.8-flash-high', defaultEffort: 'high', defaultAutoApprove: 'false' }));
+  fs.writeFileSync(file, JSON.stringify({ defaultModel: 'gemini-4-hydrogen', defaultEffort: 'high', defaultAutoApprove: 'false' }));
   assert.throws(() => new ConfigManager(file), /INVALID_CONFIG/);
 });
 

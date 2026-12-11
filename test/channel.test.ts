@@ -82,7 +82,7 @@ after(async () => {
 test('coding without changes succeeds; model prose is not machine verification', async () => {
   const workspace = fixture('no-changes'), result = await run(workspace, { response: 'No files were modified. All tests passed.' });
   assert.equal(result.status, 'SUCCESS', JSON.stringify(result)); assert.equal(result.schemaVersion, 3); assert(!('verification' in result));
-  assert.equal(result.model, 'gemini-3.8-flash-high'); assert.equal(result.effort, 'high');
+  assert.equal(result.model, 'gemini-4-hydrogen'); assert.equal(result.effort, 'high');
   assert.equal(result.upstreamDurationSeconds, 123); assert(result.elapsedSeconds !== null && result.elapsedSeconds < 30);
   assert.deepEqual(result.usage, { input_tokens: 12, output_tokens: 4 }); assert(!('audit' in result)); assert(!('rollback' in result)); assert(!('tokens' in result));
   assert.equal(result.cliMode, 'accept-edits'); assert.equal(result.autoApprove, true); assert.equal(result.cliPermissionMode, 'always-proceed');
@@ -796,7 +796,7 @@ test('Windows worker creation errors are explicit and do not start a model', { s
   assert.equal(startCount(), count);
 });
 test('config stays read-only and rejects removed migration/cache fields', () => {
-  const config = path.join(suite, 'config.json'), bytes = '{"defaultModel":"gemini-3.8-flash-high","defaultEffort":"high"}';
+  const config = path.join(suite, 'config.json'), bytes = '{"defaultModel":"gemini-4-hydrogen","defaultEffort":"high"}';
   fs.writeFileSync(config, bytes); assert.deepEqual(new ConfigManager(config).getConfig(), JSON.parse(bytes)); assert.equal(fs.readFileSync(config, 'utf8'), bytes);
   for (const defaultEffort of ['xhigh', 'max']) {
     fs.writeFileSync(config, JSON.stringify({ ...JSON.parse(bytes), defaultEffort })); assert.equal(new ConfigManager(config).getConfig().defaultEffort, defaultEffort);

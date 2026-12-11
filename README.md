@@ -250,13 +250,13 @@ MCP 在任务完成时**不会**主动通知调用方（上面的 Claude Code �
 
 ```json
 {
-  "defaultModel": "gemini-3.8-flash-high",
+  "defaultModel": "gemini-4-hydrogen",
   "defaultEffort": "high",
   "defaultAutoApprove": true
 }
 ```
 
-- `defaultModel`、`defaultEffort`：调用方不指定时使用。默认模型必须在你的 agy 账号中可用。
+- `defaultModel`、`defaultEffort`：调用方不指定时使用。默认模型必须在你的 agy 账号中可用；使用基础模型名（如 `gemini-4-hydrogen`）配合 `defaultEffort`（如 `high` 对应 `Gemini 4 Hydrogen (High)`），可避免调用方仅覆盖 `effort` 时出现模型与强度冲突。
 - `defaultAutoApprove`：可选，调用方省略 `auto_approve` 时使用，不写等同于 `true`。
 - 优先级：调用时显式传入的值 → 续接会话保存的值（仅模型和强度） → 配置文件 → 内置默认值。
 
@@ -300,7 +300,7 @@ MCP 在任务完成时**不会**主动通知调用方（上面的 Claude Code �
   - worker 本身崩溃后的自动清理只在 Windows 上支持。旧 Linux 任务记录如果没有清理令牌，执行已启动时需要人工核对遗留进程，不能自动确认停止或接管目录。
 - **识别假成功**：agy 退出时如果终止了仍在运行的后台命令，结果标为 `CLI_BACKGROUND_ABORTED`，并把已有回答作为部分结果保留。
 
-**不提供的功能**：HTTP/SSE 传输、工作区隔离或备份、自动回滚、自动重试、自动换模型、异步任务完成后主动唤醒 agent、运行中回答 agy 的交互提问。
+**不提供的功能**：HTTP/SSE 传输、工作区隔离或备份、自动回滚、自动重试、自动换模型、MCP 协议原生的异步任务完成通知（仅 Claude Code 插件提供完成唤醒钩子）、运行中回答 agy 的交互提问。
 
 ## 数据存放位置
 
@@ -378,10 +378,11 @@ npm run check
 
 工作区测试夹具遵守相同的目录规则；系统临时目录受到保护时，改用项目内已忽略的 `.verify-out/test-workspaces/`，不为测试放宽生产规则。
 
-`scripts/` 下有两个需要真实 agy 的脚本，会消耗模型额度，只能在设置 `ANTIGRAVITY_LIVE_TESTS=1` 后手动运行：
+`scripts/` 下有三个需要真实 agy 的脚本，会消耗模型额度，只能在设置 `ANTIGRAVITY_LIVE_TESTS=1` 后手动运行：
 
 - `live-cli-compat.mjs`：端到端兼容性验收。
 - `live-print-timeout.mjs`：`--print-timeout` 取值实验。
+- `live-usability.mjs`：终态等待、中断后部分结论/续接与只读守卫验收。
 
 `live-print-timeout.mjs` 比较 `0` 与正数期限（默认 `60s`），要求模型启动一个 90 秒后写入 `background-done.txt` 的后台命令。报告保存到 `audit/print-timeout-*/report.json`，记录 CLI 版本、退出码、结果状态、耗时、终止诊断和完成文件快照。只有确认两组都实际启动了同一后台命令，才可以比较；模型回复 `STARTED` 或改成前台等待都不能单独证明实验有效。
 

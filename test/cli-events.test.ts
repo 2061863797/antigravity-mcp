@@ -91,9 +91,13 @@ test('tool steps deduplicate starts, enrich metadata and separate completion fro
   send(step); send(step); send({ ...step, tool_info: { parameters: { CommandLine: 'node test.cjs', TargetFile: 'a.txt' } } });
   send({ ...step, state: 'DONE' }); send({ ...step, state: 'DONE' });
   send({ ...step, step_index: 8, state: 'FAILED', error: 'failure' }); send({ ...step, step_index: 9, state: 'DONE', success: true });
-  assert.deepEqual(events.map(event => event.kind), ['tool_start', 'tool_update', 'tool_end', 'tool_end', 'tool_end']);
+  send({ step_index: 10, step_type: 'tool', state: 'ACTIVE', tool_name: 'read_file', tool_info: { parameters: { Path: 'src/index.ts' } } });
+  send({ step_index: 11, step_type: 'tool', state: 'DONE', tool_name: 'edit_file', tool_info: { parameters: { Path: 'src/server.ts' } } });
+  assert.deepEqual(events.map(event => event.kind), ['tool_start', 'tool_update', 'tool_end', 'tool_end', 'tool_end', 'tool_start', 'tool_end']);
   assert.equal(events[2].success, undefined); assert.equal(events[2].command, 'node test.cjs'); assert.equal(events[2].file, 'a.txt');
   assert.equal(events[3].success, false); assert.equal(events[4].success, true);
+  assert.equal(events[5].tool, 'read_file'); assert.equal(events[5].file, 'src/index.ts');
+  assert.equal(events[6].tool, 'edit_file'); assert.equal(events[6].file, 'src/server.ts');
 });
 test('Chinese UTF-8 splits and several events per block preserve long final responses', () => {
   const response = '中文🙂\\引用'.repeat(3000), parser = new CliEventParser();

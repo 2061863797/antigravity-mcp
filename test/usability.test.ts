@@ -56,8 +56,8 @@ test('exit codes are translated into plain language with the raw value kept', ()
 });
 
 test('read-only guard allows reads and read-only commands and denies writes and side effects', () => {
-  for (const name of ['view_file', 'grep_search', 'list_dir', 'find_by_name']) assert.equal(evaluateToolCall(name, {}), null);
-  for (const name of ['write_to_file', 'replace_file_content', 'multi_replace_file_content', 'delete_file', 'call_mcp_tool', 'browser_subagent', 'mystery']) {
+  for (const name of ['read_file', 'view_file', 'grep_search', 'list_dir', 'find_by_name', 'update_focus', 'update_steps']) assert.equal(evaluateToolCall(name, {}), null);
+  for (const name of ['write_file', 'edit_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content', 'delete_file', 'call_mcp_tool', 'browser_subagent', 'mystery']) {
     assert.match(evaluateToolCall(name, {})!, /read_only mode/);
   }
   const command = (line: string) => evaluateToolCall('run_command', { CommandLine: line });
@@ -78,16 +78,18 @@ test('installed guard is neutral when inactive and denies writes when active', {
   assert.equal(fs.readFileSync(path.join(dir, 'guard.mjs'), 'utf8'), before);
   const invoke = (call: unknown, env: Record<string, string | undefined>) => spawnSync(process.env.ComSpec ?? 'cmd.exe', ['/d', '/c', command], {
     input: JSON.stringify({ toolCall: call }), encoding: 'utf8', windowsHide: true, env: { ...process.env, [READONLY_ENV]: undefined, ...env } });
-  const write = { name: 'write_to_file', args: { TargetFile: 'x', CodeContent: 'y' } };
+  const write = { name: 'write_file', args: { Path: 'x', Content: 'y' } };
   // 实测：钩子没有任何输出才是中性放行，输出 {} 会被 agy 当作拒绝。
   const inactive = invoke(write, {}); assert.equal(inactive.status, 0); assert.equal(inactive.stdout, '');
   const log = path.join(suite, 'guard-' + crypto.randomUUID() + '.log');
   const denied = invoke(write, { [READONLY_ENV]: log }); assert.equal(denied.status, 0);
   assert.equal(JSON.parse(denied.stdout).decision, 'deny');
-  const allowed = invoke({ name: 'view_file', args: { AbsolutePath: 'a' } }, { [READONLY_ENV]: log });
+  const legacyDenied = invoke({ name: 'write_to_file', args: { TargetFile: 'x', CodeContent: 'y' } }, { [READONLY_ENV]: log });
+  assert.equal(legacyDenied.status, 0); assert.equal(JSON.parse(legacyDenied.stdout).decision, 'deny');
+  const allowed = invoke({ name: 'read_file', args: { Path: 'a' } }, { [READONLY_ENV]: log });
   assert.equal(allowed.status, 0); assert.equal(allowed.stdout, '');
   assert.deepEqual(fs.readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line)),
-    [{ tool: 'write_to_file', denied: true }, { tool: 'view_file', denied: false }]);
+    [{ tool: 'write_file', denied: true }, { tool: 'write_to_file', denied: true }, { tool: 'read_file', denied: false }]);
   const broken = invoke(null, { [READONLY_ENV]: log }); assert.equal(JSON.parse(broken.stdout).decision, 'deny');
 });
 
@@ -100,9 +102,15 @@ test('read_only is ask-only, sets the guard environment, and fails when a write 
   assert.equal(silent.errorCode, 'READONLY_GUARD_UNAVAILABLE'); assert.equal(silent.readOnly, true);
   assert.match(JSON.parse(fs.readFileSync(capture, 'utf8')).args.join(' '), /Read-only mode is enforced/);
   assert(fs.existsSync(path.join(home, '.gemini', 'config', 'plugins', READONLY_PLUGIN, 'hooks.json')));
-  const violated = await run(fixture('readonly-violation'), { steps: [{ step_index: 2, step_type: 'tool', tool_name: 'write_to_file', state: 'DONE',
-    tool_info: { parameters: { TargetFile: 'x' } } }] }, { analysis: true, readOnly: true });
-  assert.equal(violated.errorCode, 'READONLY_VIOLATION'); assert.match(violated.errorMessage!, /write_to_file/);
+  const violated = await run(fixture('readonly-violation'), { steps: [{ step_index: 2, step_type: 'tool', tool_name: 'edit_file', state: 'DONE',
+    tool_info: { parameters: { Path: 'x' } } }] }, { analysis: true, readOnly: true });
+  assert.equal(violated.errorCode, 'READONLY_VIOLATION'); assert.match(violated.errorMessage!, /edit_file/);
+  const readOnlyAllowed = await run(fixture('readonly-read-file'), { steps: [{ step_index: 2, step_type: 'tool', tool_name: 'read_file', state: 'DONE',
+    tool_info: { parameters: { Path: 'a.txt' } } }] }, { analysis: true });
+  assert.equal(readOnlyAllowed.status, 'SUCCESS'); assert.equal(readOnlyAllowed.progress.filesRead, 2);
+  const codingPhase = await run(fixture('coding-edit-file'), { steps: [{ step_index: 2, step_type: 'tool', tool_name: 'edit_file', state: 'ACTIVE',
+    tool_info: { parameters: { Path: 'a.txt' } } }, { step_index: 2, step_type: 'tool', tool_name: 'edit_file', state: 'DONE' }] });
+  assert.equal(codingPhase.status, 'SUCCESS'); assert.equal(codingPhase.lastActivity?.phase, 'CODING'); assert.equal(codingPhase.lastActivity?.file, 'a.txt');
   const normal = await run(fixture('readonly-off'), {}, { analysis: true });
   assert.equal(normal.status, 'SUCCESS'); assert.equal(normal.readOnly, false);
 });

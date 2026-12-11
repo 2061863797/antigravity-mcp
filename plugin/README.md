@@ -72,7 +72,7 @@ claude plugin install antigravity-mcp@antigravity-local
 
 默认设置：
 
-- 模型 `gemini-3.8-flash-high`，推理强度 `high`。
+- 模型 `gemini-4-hydrogen`，推理强度 `high`（对应 `Gemini 4 Hydrogen (High)`）。
 - 自动审批开启：agy 可以直接执行命令、写入文件，所以委派时请说清任务范围。
 - 不保存原始输出日志。
 

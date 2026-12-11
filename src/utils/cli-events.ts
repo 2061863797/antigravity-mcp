@@ -129,7 +129,7 @@ export class CliEventParser {
     const field = (...keys: string[]) => keys.map(name => input[name]).find((value): value is string => typeof value === 'string' && value.length > 0);
     const progress: CliProgressEvent = { kind: 'tool_start', stepIndex: Number(step.step_index), stepId: key,
       tool: (typeof step.tool_name === 'string' ? step.tool_name : typeof info.name === 'string' ? info.name : previous?.progress.tool)?.slice(0, 128),
-      file: (field('AbsolutePath', 'TargetFile', 'file_path', 'path') ?? previous?.progress.file)?.slice(0, 32767),
+      file: (field('Path', 'AbsolutePath', 'TargetFile', 'file_path', 'path') ?? previous?.progress.file)?.slice(0, 32767),
       command: (field('CommandLine', 'command') ?? previous?.progress.command)?.slice(0, 2048) };
     const ended = step.state !== 'ACTIVE';
     this.steps.set(key, { progress, ended });

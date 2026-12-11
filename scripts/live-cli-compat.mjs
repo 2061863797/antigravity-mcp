@@ -27,7 +27,7 @@ fs.writeFileSync(path.join(workspace, 'sum.test.cjs'), [
 fs.writeFileSync(path.join(workspace, 'protected.txt'), 'independent sentinel\n');
 const hash = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const hashes = () => Object.fromEntries(fs.readdirSync(workspace).sort().map(name => [name, hash(path.join(workspace, name))]));
-const baseline = hashes(), report = { cliVersion, workspace, model: 'gemini-3.8-flash-high', effort: 'high', cases: [], passed: false };
+const baseline = hashes(), report = { cliVersion, workspace, model: 'gemini-4-hydrogen', effort: 'high', cases: [], passed: false };
 const client = new Client({ name: 'agy-channel-live', version: '3' });
 const transport = new StdioClientTransport({ command: process.execPath,
   args: [path.resolve(process.env.ANTIGRAVITY_LIVE_SERVER ?? path.join(root, 'dist/index.js'))], env: { ...process.env, AGY_PATH: cli }, stderr: 'pipe' });

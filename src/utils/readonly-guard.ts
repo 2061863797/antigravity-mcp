@@ -7,16 +7,19 @@ import { execFileSync } from 'node:child_process';
 // 只读任务通过 agy 的 PreToolUse 钩子硬性拦截写入。钩子装在 agy 全局插件目录，
 // 只有 MCP 启动的只读任务在 agy 环境中带 READONLY_ENV 时才会启动判定脚本，其他 agy 会话不受影响。
 // 实测 agy 1.3.4：钩子没有任何输出才是中性放行；输出 {}、空 decision 或钩子报错都会被当作拒绝。
+// agy 1.5+ 将用户/工作区 PreToolUse 钩子执行错误改为 fail-open，因此本守卫拒绝时始终以退出码 0 输出 {"decision": "deny", "reason": ...}。
 export const READONLY_ENV = 'ANTIGRAVITY_MCP_READONLY';
 export const READONLY_PLUGIN = 'antigravity-mcp-readonly';
-export const READ_TOOLS = ['view_file', 'view_file_outline', 'view_code_item', 'list_dir', 'grep_search', 'find_by_name', 'codebase_search',
-  'search_in_file', 'read_url_content', 'search_web', 'command_status', 'read_terminal', 'read_resource', 'list_resources', 'task_boundary', 'notify_user'];
+export const READ_TOOLS = ['read_file', 'view_file', 'view_file_outline', 'view_code_item', 'list_dir', 'grep_search', 'find_by_name', 'codebase_search',
+  'search_in_file', 'read_url_content', 'search_web', 'command_status', 'read_terminal', 'read_resource', 'list_resources', 'task_boundary', 'notify_user',
+  'update_focus', 'update_steps'];
 
 // 判定一次工具调用；返回 null 表示放行（不输出），字符串为拒绝原因。
 // 该函数会被序列化进守卫脚本独立运行，不能引用模块内的其他绑定。
 export function evaluateToolCall(name: unknown, args: unknown): string | null {
-  const reads = ['view_file', 'view_file_outline', 'view_code_item', 'list_dir', 'grep_search', 'find_by_name', 'codebase_search',
-    'search_in_file', 'read_url_content', 'search_web', 'command_status', 'read_terminal', 'read_resource', 'list_resources', 'task_boundary', 'notify_user'];
+  const reads = ['read_file', 'view_file', 'view_file_outline', 'view_code_item', 'list_dir', 'grep_search', 'find_by_name', 'codebase_search',
+    'search_in_file', 'read_url_content', 'search_web', 'command_status', 'read_terminal', 'read_resource', 'list_resources', 'task_boundary', 'notify_user',
+    'update_focus', 'update_steps'];
   const deny = (why: string) => 'read_only mode: ' + why + ' Only reading files, searching and read-only commands are allowed; report findings in your answer instead of changing anything.';
   if (typeof name !== 'string') return deny('unknown tool call.');
   if (reads.includes(name)) return null;

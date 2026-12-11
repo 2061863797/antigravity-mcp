@@ -283,14 +283,14 @@ function runTask(task: TaskRecord, { options, workspace, model, effort, args, ex
             countedSteps.add(event.stepId); toolCalls++;
             if (event.tool === 'run_command' && event.command) commands.push(event.command);
           }
-          if (tool && event.file && ['view_file', 'view_file_outline', 'view_code_item'].includes(event.tool ?? '')) filesRead.add(event.file);
+          if (tool && event.file && ['read_file', 'view_file', 'view_file_outline', 'view_code_item'].includes(event.tool ?? '')) filesRead.add(event.file);
           // 只读任务出现非读取工具成功完成，说明守卫没有拦住，按违规处理。
           if (options.readOnly && event.kind === 'tool_end' && event.success !== false && event.tool
             && !READ_TOOLS.includes(event.tool) && event.tool !== 'run_command') readOnlyViolation ??= event.tool;
           if (event.kind === 'response') { partial?.text(event.stepId, event.textDelta); responseChars += event.textDelta?.length ?? 0; }
           let currentPhase = task.result.currentPhase;
           if (currentPhase !== 'STOPPING') {
-            if (event.kind === 'tool_start' && ['write_to_file', 'replace_file_content', 'multi_replace_file_content', 'notebook_edit'].includes(event.tool ?? '')) currentPhase = 'CODING';
+            if (event.kind === 'tool_start' && ['write_file', 'edit_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content', 'notebook_edit'].includes(event.tool ?? '')) currentPhase = 'CODING';
             else if (currentPhase === 'PREPARING' && (event.kind === 'initialization' || event.kind === 'response' || tool)) currentPhase = 'ANALYZING';
           }
           let recentTools = task.result.recentTools, latestText = task.result.latestText;

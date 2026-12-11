@@ -163,7 +163,7 @@ test('Windows plugin ZIP relocates with metadata, production dependencies and or
         prompt: prompt({ writes: { 'a.txt': 'generated' }, response: '已完成编码' }), workspace_dir: workspace,
       }));
       assert.equal(code.status, 'SUCCESS', JSON.stringify(code)); assert(code.conversationId);
-      assert.equal(code.model, 'gemini-3.8-flash-high'); assert.equal(code.effort, 'high'); assert.equal(code.autoApprove, true);
+      assert.equal(code.model, 'gemini-4-hydrogen'); assert.equal(code.effort, 'high'); assert.equal(code.autoApprove, true);
       assert.equal(code.rawLog, null); assert.deepEqual(code.usage, { input_tokens: 12, output_tokens: 4 });
       assert.equal(code.executionWorkspaceDir, workspace);
       const resumed = data(await call(client, 'antigravity_ask', {
