@@ -692,6 +692,39 @@ test('task records survive a new tracker; elapsed queries and heartbeats do not 
   tracker.finish(task, { status: 'SUCCESS', executionStatus: 'SUCCESS' }); assert.equal(tracker.get('memory-task')?.result.status, 'SUCCESS');
   assert.equal(new TaskTracker().get('memory-task')?.result.status, 'SUCCESS');
 });
+test('remote task disappearance wakes all waiters once and releases the watcher', async () => {
+  const owner = new TaskTracker(), remote = new TaskTracker(), id = 'removed-remote-task';
+  const active = owner.create({ taskId: id, workspaceDir: suite });
+  let notifications = 0;
+  const unsubscribe = remote.subscribe(id, () => { notifications++; assert.equal(remote.get(id), undefined); });
+  const waits = [remote.waitForTerminal(id, 5000), remote.waitForRevision(id, active.result.revision, 5000)];
+  try {
+    fs.unlinkSync(taskFile(id));
+    assert.equal(remote.get(id), undefined);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(notifications, 1);
+    assert.equal(remote['listeners'].get(id)?.size, 1);
+    await Promise.all(waits);
+  } finally {
+    unsubscribe();
+    owner.finish(active, { status: 'SUCCESS', executionStatus: 'SUCCESS' });
+  }
+  assert.equal(remote['watchers'].size, 0);
+});
+test('remote completed task reads bound both record and stamp caches', () => {
+  const owner = new TaskTracker(), remote = new TaskTracker();
+  const task = owner.create({ taskId: 'remote-template', workspaceDir: suite });
+  owner.finish(task, { status: 'SUCCESS', executionStatus: 'SUCCESS' });
+  const record = readTask('remote-template')!;
+  for (let index = 0; index < 105; index++) {
+    const id = 'remote-cache-' + index;
+    fs.writeFileSync(taskFile(id), JSON.stringify({ ...record, result: { ...record.result, taskId: id } }));
+    assert.equal(remote.get(id)?.result.status, 'SUCCESS');
+    fs.unlinkSync(taskFile(id));
+  }
+  assert.equal(remote['tasks'].size, 100);
+  assert.equal(remote['stamps'].size, 100);
+});
 test('completed task cache evicts old records without evicting an active task', () => {
   const tracker = new TaskTracker(), active = tracker.create({ taskId: 'cache-active', workspaceDir: suite });
   for (let index = 0; index < 105; index++) {

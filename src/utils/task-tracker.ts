@@ -49,7 +49,12 @@ export class TaskTracker {
       const revision = task?.result.revision;
       if (!task || stamp === undefined || this.stamps.get(id) !== stamp) {
         const stored = readTask(id);
-        if (!stored) { this.tasks.delete(id); this.stamps.delete(id); return undefined; }
+        if (!stored) {
+          this.tasks.delete(id); this.stamps.delete(id);
+          // 先移出缓存，再通知；监听者重新读取时不会重复触发消失事件。
+          if (task) this.notify(task);
+          return undefined;
+        }
         if (task) Object.assign(task, stored); else { task = { ...stored, remote: true }; this.tasks.set(id, task); }
         if (stamp === undefined) this.stamps.delete(id); else this.stamps.set(id, stamp);
       }
@@ -68,6 +73,7 @@ export class TaskTracker {
         }
       }
       if (revision !== undefined && revision !== task.result.revision) this.notify(task);
+      if (task.result.status !== 'RUNNING') this.prune();
     }
     return task;
   }
@@ -103,7 +109,7 @@ export class TaskTracker {
   private prune(): void {
     // 活动任务不能淘汰；完成任务按创建顺序限制缓存，总量通常不超过 100。
     if (this.tasks.size > 100) for (const [id, task] of this.tasks) {
-      if (task.result.status !== 'RUNNING') { this.tasks.delete(id); this.stamps.delete(id); }
+      if (task.result.status !== 'RUNNING' && !this.listeners.has(id)) { this.tasks.delete(id); this.stamps.delete(id); }
       if (this.tasks.size <= 100) break;
     }
   }
@@ -177,6 +183,7 @@ export class TaskTracker {
     }, 100));
     return () => { subscribers!.delete(listener); if (!subscribers!.size) {
       this.listeners.delete(id); clearInterval(this.watchers.get(id)); this.watchers.delete(id);
+      this.prune();
     } };
   }
   public async waitForRevision(id: string, revision: number, waitMs: number, signal?: AbortSignal): Promise<void> {
