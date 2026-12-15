@@ -7,7 +7,7 @@
 
 直接调用本机 agy，不调用 Gemini API，不保存账号凭据。
 
-**版本 2.1.1 · 结果协议 schemaVersion 3 · 传输方式：本地 stdio**
+**版本 2.1.2 · 结果协议 schemaVersion 3 · 传输方式：本地 stdio**
 
 ## 提供的工具
 

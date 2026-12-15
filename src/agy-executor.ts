@@ -411,20 +411,30 @@ function runTask(task: TaskRecord, { options, workspace, model, effort, args, ex
   task.completion = execution;
   return waitForTask(task, options);
 }
-function waitForTask(task: TaskRecord, options: AgyExecuteOptions, notifyProgress = requestProgress(options)): Promise<TaskResult> | TaskResult {  const taskId = task.result.taskId!;
+export function waitForTask(task: TaskRecord, options: AgyExecuteOptions, notifyProgress = requestProgress(options)): Promise<TaskResult> | TaskResult {
+  const taskId = task.result.taskId!;
   if (options.asyncMode) return taskTracker.report(task);
   return new Promise<TaskResult>(resolve => {
     let settled = false;
     const finish = () => {
       if (settled) return; settled = true; clearTimeout(waitTimer); clearInterval(heartbeat); unsubscribe();
       options.requestSignal?.removeEventListener('abort', finish);
-      const result = taskTracker.report(task);
+      // 断线或超时可能先于轮询，不能再用已失效的 RUNNING 快照答复客户端。
+      let result: TaskResult;
+      try {
+        const current = task.remote && task.result.status === 'RUNNING' ? taskTracker.get(taskId) : task;
+        result = current ? taskTracker.report(current)
+          : normalizeResult({ status: 'ERROR', executionStatus: 'TASK_NOT_FOUND', errorCode: 'TASK_NOT_FOUND', taskId });
+      } catch (error) {
+        result = normalizeResult({ status: 'ERROR', executionStatus: 'TASK_READ_FAILED', errorCode: 'TASK_READ_FAILED',
+          taskId, errorMessage: String(error), failureStage: 'QUERY' });
+      }
       void notifyProgress(result).then(() => resolve(result));
     };
-    const unsubscribe = taskTracker.subscribe(taskId, () => {
+    const unsubscribe = taskTracker.subscribe(taskId, current => {
       if (settled) return;
-      void notifyProgress(task.result);
-      if (task.result.status !== 'RUNNING' || task.result.errorCode && task.result.currentPhase === 'STOPPING') { finish(); return; }
+      if (!current || current.result.status !== 'RUNNING' || current.result.errorCode && current.result.currentPhase === 'STOPPING') { finish(); return; }
+      void notifyProgress(current.result);
     });
     const waitTimer = options.requestWaitTimeoutMs === undefined ? undefined
       : setTimeout(finish, Math.max(1, options.requestWaitTimeoutMs - (Date.now() - task.startedAt)));

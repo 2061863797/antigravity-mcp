@@ -26,7 +26,7 @@ export interface TaskRecord extends StoredTask {
 }
 export class TaskTracker {
   private tasks = new Map<string, TaskRecord>();
-  private listeners = new Map<string, Set<() => void>>();
+  private listeners = new Map<string, Set<(current: TaskRecord | undefined) => void>>();
   private watchers = new Map<string, ReturnType<typeof setInterval>>();
   private stamps = new Map<string, string>();
   public create(data: Partial<TaskResult> & { taskId: string; workspaceDir: string }, posixJobToken?: string): TaskRecord {
@@ -52,7 +52,7 @@ export class TaskTracker {
         if (!stored) {
           this.tasks.delete(id); this.stamps.delete(id);
           // 先移出缓存，再通知；监听者重新读取时不会重复触发消失事件。
-          if (task) this.notify(task);
+          if (task) this.notify(id, undefined);
           return undefined;
         }
         if (task) Object.assign(task, stored); else { task = { ...stored, remote: true }; this.tasks.set(id, task); }
@@ -72,7 +72,7 @@ export class TaskTracker {
           if (!pending) removeTaskInput(id);
         }
       }
-      if (revision !== undefined && revision !== task.result.revision) this.notify(task);
+      if (revision !== undefined && revision !== task.result.revision) this.notify(id, task);
       if (task.result.status !== 'RUNNING') this.prune();
     }
     return task;
@@ -101,9 +101,9 @@ export class TaskTracker {
       task.heartbeatAt = Date.now(); Object.assign(task.result, this.observed(task)); this.persist(task, true);
     }
   }
-  private notify(task: TaskRecord): void {
-    for (const listener of this.listeners.get(task.result.taskId!) ?? []) {
-      try { listener(); } catch (error) { logger.warn('Progress subscriber failed:', error); }
+  private notify(id: string, current: TaskRecord | undefined): void {
+    for (const listener of this.listeners.get(id) ?? []) {
+      try { listener(current); } catch (error) { logger.warn('Progress subscriber failed:', error); }
     }
   }
   private prune(): void {
@@ -129,7 +129,7 @@ export class TaskTracker {
     if (effective) result.lastProgressAt = new Date().toISOString();
     if (significantChange(task.result, result)) result.progressRevision = task.result.progressRevision + 1;
     task.result = result;
-    this.persist(task); this.notify(task);
+    this.persist(task); this.notify(task.result.taskId!, task);
   }
   public output(task: TaskRecord): void {
     task.result.lastOutputAt = new Date().toISOString();
@@ -174,17 +174,20 @@ export class TaskTracker {
   private hasEscapedProcesses(task: TaskRecord): boolean {
     try { return this.escapedPids(task).length > 0; } catch { return true; }
   }
-  public subscribe(id: string, listener: () => void): () => void {
+  public subscribe(id: string, listener: (current: TaskRecord | undefined) => void): () => void {
     const remote = this.get(id)?.remote;
     let subscribers = this.listeners.get(id); if (!subscribers) this.listeners.set(id, subscribers = new Set());
-    subscribers.add(listener);
+    // 同一回调也可独立订阅多次，每个退订函数只拥有自己的注册。
+    const subscription = (current: TaskRecord | undefined) => listener(current);
+    subscribers.add(subscription);
     if (!this.watchers.has(id) && remote) this.watchers.set(id, setInterval(() => {
       try { this.get(id); } catch (error) { logger.warn('Task observation failed:', error); }
     }, 100));
-    return () => { subscribers!.delete(listener); if (!subscribers!.size) {
+    return () => {
+      if (!subscribers.delete(subscription) || subscribers.size || this.listeners.get(id) !== subscribers) return;
       this.listeners.delete(id); clearInterval(this.watchers.get(id)); this.watchers.delete(id);
       this.prune();
-    } };
+    };
   }
   public async waitForRevision(id: string, revision: number, waitMs: number, signal?: AbortSignal): Promise<void> {
     return this.waitUntil(id, waitMs, signal, task => task.result.revision !== revision);
@@ -196,13 +199,18 @@ export class TaskTracker {
   }
   // 任务消失或进入终态时总是返回；changed 决定运行中的哪些变化也提前返回。
   private async waitUntil(id: string, waitMs: number, signal: AbortSignal | undefined, changed: (task: TaskRecord) => boolean): Promise<void> {
-    const ready = () => { const task = this.get(id); return !task || task.result.status !== 'RUNNING' || changed(task); };
-    if (ready() || waitMs <= 0 || signal?.aborted) return;
+    const ready = (task: TaskRecord | undefined) => !task || task.result.status !== 'RUNNING' || changed(task);
+    if (ready(this.get(id)) || waitMs <= 0 || signal?.aborted) return;
     await new Promise<void>(resolve => {
-      const finish = () => { clearTimeout(timer); unsubscribe(); signal?.removeEventListener('abort', finish); resolve(); };
-      const unsubscribe = this.subscribe(id, () => { if (ready()) finish(); });
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer); unsubscribe(); signal?.removeEventListener('abort', finish); resolve();
+      };
+      const unsubscribe = this.subscribe(id, current => { if (ready(current)) finish(); });
       const timer = setTimeout(finish, waitMs);
-      signal?.addEventListener('abort', finish, { once: true }); if (ready() || signal?.aborted) finish();
+      signal?.addEventListener('abort', finish, { once: true }); if (ready(this.get(id)) || signal?.aborted) finish();
     });
   }
   public async cancel(id: string, reason = 'CANCELLED'): Promise<TaskRecord | undefined> {

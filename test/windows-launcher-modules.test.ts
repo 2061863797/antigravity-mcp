@@ -7,6 +7,22 @@ import os from 'node:os';
 import path from 'node:path';
 import { runManagedProcess } from '../src/utils/managed-process.js';
 
+test('Windows launcher restores shell lookup for a minimal MCP environment', {
+  skip: process.platform !== 'win32'
+}, async () => {
+  const system = path.join(process.env.SystemRoot!, 'System32');
+  const probe = "console.log(JSON.stringify([process.env.ComSpec,process.env.windir,process.env.PATHEXT,require('child_process').execFileSync('powershell',['-NoProfile','-Command','Write-Output ready'],{encoding:'utf8'}).trim()]))";
+  const result = await runManagedProcess(process.execPath, ['-e', probe], {
+    env: { PATH: system, Path: system, ComSpec: '', WINDIR: '', PATHEXT: '' }, timeoutMs: 15000
+  });
+  assert.equal(result.exitCode, 0, result.stderr);
+  const [cmd, root, extensions, message] = JSON.parse(result.stdout);
+  assert.equal(cmd.toLowerCase(), path.join(system, 'cmd.exe').toLowerCase());
+  assert.equal(root.toLowerCase(), process.env.SystemRoot!.toLowerCase());
+  assert.match(extensions, /\.CMD/i);
+  assert.equal(message, 'ready');
+});
+
 test('Windows Job launcher works without module autoload and clears only its private environment', {
   skip: process.platform !== 'win32' ? '需要 Windows PowerShell 与 Job Object 启动器' : false,
   timeout: 30000

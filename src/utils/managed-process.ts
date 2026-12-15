@@ -13,6 +13,35 @@ export interface ProcessResult {
   stdout: string; stderr: string; exitCode: number | null; error?: string; stopped: boolean;
 }
 
+// MCP 客户端可能只传递少量环境变量。worker 和 agy 都要能按名称启动 PowerShell 与守卫批处理。
+function windowsEnvironment(input: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env = { ...input };
+  const root = process.env.SystemRoot || 'C:\\Windows';
+  const system = path.join(root, 'System32');
+  const defaults: Record<string, string> = {
+    SystemRoot: root, WINDIR: root, ComSpec: path.join(system, 'cmd.exe'),
+    PATHEXT: '.COM;.EXE;.BAT;.CMD'
+  };
+  for (const [name, fallback] of Object.entries(defaults)) {
+    // Windows 环境变量不区分大小写，合并后不能让空的同名键遮住有效值。
+    let value = fallback;
+    for (const key of Object.keys(env)) {
+      if (key.toLowerCase() !== name.toLowerCase()) continue;
+      if (env[key]?.trim()) value = env[key]!;
+      delete env[key];
+    }
+    env[name] = value;
+  }
+  const paths = new Set([path.dirname(process.execPath), system, path.dirname(powershellPath)]);
+  for (const key of Object.keys(env)) {
+    if (key.toLowerCase() !== 'path') continue;
+    for (const entry of env[key]?.split(path.delimiter) ?? []) if (entry) paths.add(entry);
+    delete env[key];
+  }
+  env.Path = [...paths].join(path.delimiter);
+  return env;
+}
+
 export async function startWindowsWorker(executable: string, args: string[], cwd: string, env: NodeJS.ProcessEnv): Promise<number> {
   // 由 Windows 创建独立 worker，避免继承客户端的进程树和 Job；环境通过内存传递。
   const script = String.raw`
@@ -56,7 +85,7 @@ try {
   try {
     ({ stdout } = await promisify(execFile)(powershellPath, ['-NoProfile', '-NonInteractive', '-Command', script], {
       windowsHide: true, timeout: 10000, maxBuffer: 8192,
-      env: { ...env, AGY_MCP_WORKER_COMMAND: formatCommandLine(executable, args), AGY_MCP_WORKER_CWD: cwd }
+      env: { ...windowsEnvironment(env), AGY_MCP_WORKER_COMMAND: formatCommandLine(executable, args), AGY_MCP_WORKER_CWD: cwd }
     }));
   } catch (error) {
     const failure = error as Error & { code?: number | string | null; signal?: string | null; killed?: boolean; stderr?: string };
@@ -325,14 +354,8 @@ export async function runManagedProcess(executable: string, args: string[], opti
   if (options.signal?.aborted) return { stdout: '', stderr: '', exitCode: null, error: 'CANCELLED', stopped: true };
 
   return new Promise(resolve => {
-    const env = { ...process.env, ...options.env };
-    if (process.platform === 'win32') {
-      if (!Object.keys(env).some(key => key.toLowerCase() === 'pathext' && env[key])) env.PATHEXT = '.COM;.EXE;.BAT;.CMD';
-      const pathKeys = Object.keys(env).filter(key => key.toLowerCase() === 'path');
-      const inheritedPath = pathKeys.map(key => env[key]).filter(Boolean).join(path.delimiter);
-      for (const key of pathKeys) delete env[key];
-      env.Path = [path.dirname(process.execPath), inheritedPath, path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32')].filter(Boolean).join(path.delimiter);
-    }
+    const inherited = { ...process.env, ...options.env };
+    const env = process.platform === 'win32' ? windowsEnvironment(inherited) : inherited;
     const jobToken = process.platform === 'win32' ? undefined : options.jobToken ?? crypto.randomUUID();
     if (jobToken) env.AGY_MCP_JOB_TOKEN = jobToken;
     const workingDir = options.cwd ?? process.cwd();

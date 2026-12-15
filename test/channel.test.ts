@@ -14,7 +14,7 @@ const temporaryRoot = testTempRoot(), suite = fs.mkdtempSync(path.join(temporary
 const home = path.join(suite, 'home'); fs.mkdirSync(home);
 (os as unknown as { homedir: () => string }).homedir = () => home;
 const starts = path.join(suite, 'starts'); process.env.TEST_MODEL_STARTS = starts;
-const { executeAgy, validateCommandLine } = await import('../src/agy-executor.js');
+const { executeAgy, validateCommandLine, waitForTask } = await import('../src/agy-executor.js');
 const { taskTracker, TaskTracker } = await import('../src/utils/task-tracker.js');
 const { acquireWorkspaceLease, releaseWorkspaceLease } = await import('../src/utils/workspace-lease.js');
 const { runManagedProcess, startWindowsWorker } = await import('../src/utils/managed-process.js');
@@ -691,6 +691,81 @@ test('task records survive a new tracker; elapsed queries and heartbeats do not 
   tracker.heartbeat(task); assert.equal(new TaskTracker().get('memory-task')?.result.revision, revision);
   tracker.finish(task, { status: 'SUCCESS', executionStatus: 'SUCCESS' }); assert.equal(tracker.get('memory-task')?.result.status, 'SUCCESS');
   assert.equal(new TaskTracker().get('memory-task')?.result.status, 'SUCCESS');
+});
+test('stale unsubscribe cannot remove a reconnected listener or its watcher', () => {
+  const owner = new TaskTracker(), remote = new TaskTracker(), id = 'reconnected-listener';
+  const active = owner.create({ taskId: id, workspaceDir: suite });
+  let calls = 0;
+  const listener = () => { calls++; };
+  const stale = remote.subscribe(id, listener);
+  stale();
+  const current = remote.subscribe(id, listener);
+  try {
+    stale();
+    assert(remote['watchers'].has(id));
+    owner.finish(active, { status: 'SUCCESS', executionStatus: 'SUCCESS' });
+    remote.get(id);
+    assert.equal(calls, 1);
+  } finally {
+    current(); current();
+    owner.finish(active, { status: 'SUCCESS', executionStatus: 'SUCCESS' });
+  }
+  assert(!remote['watchers'].has(id));
+});
+test('synchronous remote waits report a missing task and release all subscriptions', async () => {
+  const owner = new TaskTracker(), id = 'sync-removed-remote';
+  const active = owner.create({ taskId: id, workspaceDir: suite });
+  const remote = taskTracker.get(id)!;
+  const controller = new AbortController();
+  const options = { prompt: 'offline', workspaceDir: suite, requestSignal: controller.signal };
+  const waits = [waitForTask(remote, options), waitForTask(remote, options)];
+  try {
+    fs.unlinkSync(taskFile(id));
+    assert.equal(taskTracker.get(id), undefined);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert(!taskTracker['listeners'].has(id));
+    assert(!taskTracker['watchers'].has(id));
+    for (const result of await Promise.all(waits)) {
+      assert.equal(result.status, 'ERROR');
+      assert.equal(result.errorCode, 'TASK_NOT_FOUND');
+      assert.equal(result.taskId, id);
+    }
+    assert(!fs.existsSync(taskFile(id)));
+  } finally {
+    controller.abort();
+    owner.finish(active, { status: 'SUCCESS', executionStatus: 'SUCCESS' });
+  }
+});
+test('aborting a sync wait before the next poll never reports a vanished worker as running', async () => {
+  const owner = new TaskTracker(), id = 'removed-before-abort';
+  const active = owner.create({ taskId: id, workspaceDir: suite });
+  const controller = new AbortController();
+  const waiting = waitForTask(taskTracker.get(id)!, { prompt: 'offline', workspaceDir: suite, requestSignal: controller.signal });
+  try {
+    fs.unlinkSync(taskFile(id));
+    controller.abort();
+    assert.equal((await waiting).errorCode, 'TASK_NOT_FOUND');
+    assert(!taskTracker['watchers'].has(id));
+  } finally {
+    controller.abort();
+    owner.finish(active, { status: 'SUCCESS', executionStatus: 'SUCCESS' });
+  }
+});
+test('a disconnected waiter leaves other waits and a fresh tracker able to finish', async () => {
+  const owner = new TaskTracker(), id = 'parallel-reconnect';
+  const active = owner.create({ taskId: id, workspaceDir: suite });
+  const controller = new AbortController(), reconnect = new TaskTracker();
+  const abandoned = taskTracker.waitForTerminal(id, 5000, controller.signal);
+  const current = waitForTask(taskTracker.get(id)!, { prompt: 'offline', workspaceDir: suite, requestWaitTimeoutMs: 5000 });
+  controller.abort(); await abandoned;
+  assert.equal(taskTracker['listeners'].get(id)?.size, 1);
+  const second = reconnect.waitForTerminal(id, 5000);
+  owner.finish(active, { status: 'SUCCESS', executionStatus: 'SUCCESS', response: 'done' });
+  const [result] = await Promise.all([current, second]);
+  assert.equal(result.response, 'done');
+  assert.equal(reconnect.get(id)?.result.response, 'done');
+  assert(!taskTracker['watchers'].has(id));
+  assert(!reconnect['watchers'].has(id));
 });
 test('remote task disappearance wakes all waiters once and releases the watcher', async () => {
   const owner = new TaskTracker(), remote = new TaskTracker(), id = 'removed-remote-task';
