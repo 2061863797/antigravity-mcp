@@ -46,11 +46,21 @@ after(() => {
   fs.rmSync(suite, { recursive: true, force: true });
 });
 
-test('reused owner PID ends the old task at its saved elapsed time and allows directory reuse', { skip: process.platform !== 'win32' }, () => {
+test('a reused owner PID still needs Windows Job proof before ending the old task and allowing directory reuse', { skip: process.platform !== 'win32' }, () => {
   const workspace = fixture('reused-owner'), wrong = String(BigInt(requireSelfIdentity()!) + 1n);
-  saveTask(record('reused-owner', workspace, process.pid, wrong));
-  lease('reused-owner', workspace, process.pid, wrong);
-  const tracker = new TaskTracker(), task = tracker.get('reused-owner')!;
+  const file = lease('reused-owner', workspace, process.pid, wrong);
+  const token = path.basename(file, '.json');
+  saveTask({ ...record('reused-owner', workspace, process.pid, wrong), lease: { file, token } });
+  const tracker = new TaskTracker();
+  assert.equal(identityState(process.pid, wrong), 'EXITED');
+  const pending = tracker.get('reused-owner')!;
+  assert.equal(pending.result.status, 'RUNNING');
+  assert.equal(pending.result.errorCode, 'PROCESS_TERMINATION_UNCONFIRMED');
+  assert.throws(() => acquireWorkspaceLease('reused-successor', workspace), /PROCESS_TERMINATION_UNCONFIRMED/);
+  assert(fs.existsSync(file));
+  assert.equal(process.kill(process.pid, 0), true, 'the recycled PID still belongs to this live process');
+  fs.writeFileSync(file + '.job-stopped', token); // Simulate the already verified native Job receipt.
+  const task = tracker.get('reused-owner')!;
   assert.equal(task.result.status, 'ERROR'); assert.equal(task.result.errorCode, 'WORKER_INTERRUPTED');
   assert.equal(tracker.report(task).elapsedSeconds, 7); assert.equal(identityState(process.pid, wrong), 'EXITED');
   assert.equal(acquireWorkspaceLease('reused-successor', workspace), true); releaseWorkspaceLease('reused-successor');

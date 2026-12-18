@@ -1,11 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { getAgyExecutablePath } from './paths.js';
 import { ensureAgyVersion, MIN_AGY_VERSION } from './agy-version.js';
-import { stateHome } from './task-store.js';
+import { localWorkspaceStateDirectory, publishNewJson, stateHome, taskStateDirectory, workspaceLeaseDirectory } from './task-store.js';
+import { failureCode } from './task-result.js';
 import { powershellPath } from './process-identity.js';
 
 export interface DoctorCheck { name: 'agy' | 'config' | 'stateDir' | 'powershell'; ok: boolean; skipped?: boolean; detail: Record<string, unknown> }
@@ -15,7 +15,43 @@ export interface DoctorOptions {
 }
 const message = (error: unknown) => String(error instanceof Error ? error.message : error).slice(0, 4096);
 
-// 只读预检：不调用模型、不创建任务或会话；状态目录只写入并删除一个探测文件。
+// Probe the actual local state volume, preferring the lease directory if already present.
+function existingStateDirectory(directory: string, home: string): string {
+  let parent = directory;
+  for (;;) {
+    try {
+      if (!fs.statSync(parent).isDirectory()) throw new Error('STATE_DIR_UNAVAILABLE: 不是目录：' + parent);
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      if (parent === home) throw new Error('STATE_DIR_UNAVAILABLE: 状态目录不存在：' + home);
+      parent = path.dirname(parent); // Never probe a different directory outside configured state home.
+    }
+  }
+  return localWorkspaceStateDirectory(parent);
+}
+function probeWorkspaceState(parent: string): void {
+  const scratch = fs.mkdtempSync(path.join(parent, '.antigravity-doctor-'));
+  const file = path.join(scratch, 'probe.json');
+  try {
+    if (!publishNewJson(file, { check: true }) || publishNewJson(file, { check: false })
+        || fs.readFileSync(file, 'utf8') !== '{"check":true}') {
+      throw new Error('STATE_HARDLINK_UNAVAILABLE: 硬链接未能无覆盖地发布记录：' + parent);
+    }
+  } finally {
+    fs.rmSync(file, { force: true });
+    fs.rmdirSync(scratch);
+  }
+}
+
+function probeTaskRecordState(parent: string): void {
+  const scratch = fs.mkdtempSync(path.join(parent, '.antigravity-doctor-'));
+  const file = path.join(scratch, 'probe.json');
+  try { fs.writeFileSync(file, '{}', { flag: 'wx', mode: 0o600 }); }
+  finally { fs.rmSync(file, { force: true }); fs.rmdirSync(scratch); }
+}
+
+// Preflight never calls a model or creates a task/session or persistent state directory.
 export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorReport> {
   const checks: DoctorCheck[] = [];
   try {
@@ -39,14 +75,20 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
       note: '默认模型是否在 agy 账号中可用未经模型调用验证；不可用时由用户显式指定 model。' } });
   } catch (error) { checks.push({ name: 'config', ok: false, detail: { path: configPath, error: message(error) } }); }
 
-  let jobs: string | undefined;
+  let leaseDirectory: string | undefined;
   try {
-    jobs = path.join(stateHome(), '.gemini', 'antigravity-mcp-jobs-v1');
-    fs.mkdirSync(jobs, { recursive: true });
-    const probe = path.join(jobs, '.doctor-' + crypto.randomUUID() + '.tmp');
-    fs.writeFileSync(probe, 'probe', { flag: 'wx' }); fs.unlinkSync(probe);
-    checks.push({ name: 'stateDir', ok: true, detail: { path: jobs } });
-  } catch (error) { checks.push({ name: 'stateDir', ok: false, detail: { path: jobs ?? null, error: message(error) } }); }
+    leaseDirectory = path.resolve(workspaceLeaseDirectory());
+    const home = path.resolve(stateHome());
+    const testedDirectory = existingStateDirectory(leaseDirectory, home);
+    const taskDirectory = existingStateDirectory(path.resolve(taskStateDirectory()), home);
+    probeWorkspaceState(testedDirectory);
+    if (taskDirectory !== testedDirectory) probeTaskRecordState(taskDirectory);
+    checks.push({ name: 'stateDir', ok: true, detail: { path: leaseDirectory, testedDirectory, taskDirectory, atomicHardLinks: true } });
+  } catch (error) {
+    const errorCode = failureCode(error, 'STATE_DIR_UNAVAILABLE');
+    checks.push({ name: 'stateDir', ok: false, detail: { path: leaseDirectory ?? null, atomicHardLinks: false, errorCode,
+      error: message(error), hint: '将 ANTIGRAVITY_MCP_STATE_HOME 指向已有且可写、支持原子硬链接的本机目录（Windows 例如 NTFS），不使用同步目录或网络盘。' } });
+  }
 
   if ((options.platform ?? process.platform) !== 'win32') {
     checks.push({ name: 'powershell', ok: true, skipped: true, detail: { reason: '仅 Windows 的 Job 启动器需要 PowerShell FullLanguage' } });

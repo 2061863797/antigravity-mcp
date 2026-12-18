@@ -25,8 +25,8 @@ export const taskInput = {
 };
 // 只读权限只对问答、分析和审核开放；编码任务需要写文件。
 export const askInput = { ...taskInput,
-  read_only: z.boolean().optional().describe('默认 false。true 时由 agy 钩子硬性拦截：只允许读文件、搜索和只读命令（如 git status/diff/log、rg、Get-Content），'
-    + '写文件、编辑和其他命令一律被拒绝；任务提示中的“不要修改”只是约束，不等于只读。审核、复核、调研类任务推荐传 true。') };
+  read_only: z.boolean().optional().describe('默认 false。true 时请仅用原生读文件、搜索与进度工具；agy 钩子实际运行时拒绝所有终端命令、编辑和其他工具。'
+    + '这不是系统级只读权限。审核、复核、调研类任务推荐传 true。') };
 type DelegateInput = z.output<z.ZodObject<typeof taskInput>> & { read_only?: boolean };
 // schema 的默认值保持 true；只有调用方未显式传入时，才交给执行器按 defaultAutoApprove 决定。
 export function requestedAutoApprove(args: Pick<DelegateInput, 'auto_approve'>, raw: unknown): boolean | undefined {

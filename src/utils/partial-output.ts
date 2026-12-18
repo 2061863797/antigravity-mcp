@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { logger } from './logger.js';
 
 // 运行中把 agy 的全部回复文字按步骤追加到文件，进程被结束后仍能取回部分结论。
@@ -43,5 +44,20 @@ export class PartialOutput {
       try { fs.appendFileSync(this.file, parts.join('\n') + '\n', { mode: 0o600 }); } catch (error) { this.fail(error); }
     }
   }
-  public get written(): boolean { return this.bytes > 0; }
+}
+
+// 写原始字节，日志截断不影响解析器继续消费完整事件流。
+export function openRawLog(file: string) {
+  const maxBytes = 5 * 1024 * 1024;
+  const marker = Buffer.from('\nRAW_STDOUT_LOG_TRUNCATED: log size limit reached; event parsing continued.\n');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const fd = fs.openSync(file, 'wx', 0o600);
+  const info = { path: file, maxBytes, writtenBytes: 0, truncated: false };
+  function write(chunk: Buffer) {
+    if (info.truncated) return;
+    const remaining = maxBytes - marker.length - info.writtenBytes;
+    if (remaining > 0) info.writtenBytes += fs.writeSync(fd, chunk.subarray(0, remaining));
+    if (chunk.length > remaining) { info.writtenBytes += fs.writeSync(fd, marker); info.truncated = true; }
+  }
+  return { info, write, close: () => fs.closeSync(fd) };
 }

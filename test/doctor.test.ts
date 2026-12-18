@@ -22,7 +22,7 @@ async function withEnv<T>(values: Record<string, string | undefined>, action: ()
 }
 
 test('doctor passes every check without starting a model', async () => {
-  const state = path.join(root, 'state-ok'), starts = path.join(root, 'models-ok');
+  const state = path.join(root, 'state-ok'), starts = path.join(root, 'models-ok'); fs.mkdirSync(state);
   await withEnv({ ANTIGRAVITY_MCP_STATE_HOME: state, TEST_AGY_VERSION: 'agy 1.3.0', TEST_MODEL_STARTS: starts, ANTIGRAVITY_SKIP_VERSION_CHECK: undefined }, async () => {
     const report = await runDoctor({ cliPath: process.execPath, cliArgsPrefix: [fakeCli('ok')], platform: 'win32', languageMode: () => 'FullLanguage\r\n' });
     assert.equal(report.ok, true, JSON.stringify(report));
@@ -31,7 +31,9 @@ test('doctor passes every check without starting a model', async () => {
     assert.equal(typeof check(report, 'config').detail.defaultModel, 'string');
     assert.equal(typeof check(report, 'config').detail.defaultEffort, 'string');
     assert.equal(check(report, 'powershell').detail.languageMode, 'FullLanguage');
-    assert.deepEqual(fs.readdirSync(path.join(state, '.gemini', 'antigravity-mcp-jobs-v1')), []);
+    assert.equal(check(report, 'stateDir').detail.atomicHardLinks, true);
+    assert.equal(check(report, 'stateDir').detail.testedDirectory, fs.realpathSync.native(state));
+    assert.deepEqual(fs.readdirSync(state), [], 'doctor must not create persistent state folders');
     assert(!fs.existsSync(starts));
     const posix = await runDoctor({ cliPath: process.execPath, cliArgsPrefix: [fakeCli('ok-posix')], platform: 'linux', languageMode: () => assert.fail('not called') });
     assert.equal(posix.ok, true); assert.equal(check(posix, 'powershell').skipped, true);
@@ -61,7 +63,8 @@ test('doctor reports a missing agy path', async () => {
 
 test('--doctor prints JSON, exits non-zero for invalid config and registers no MCP tools', async () => {
   const config = path.join(root, 'invalid-config.json'); fs.writeFileSync(config, '{"defaultModel":"Bad Model"}');
-  const env = { ...process.env, ANTIGRAVITY_CONFIG_PATH: config, ANTIGRAVITY_MCP_STATE_HOME: path.join(root, 'state-cli'), AGY_PATH: path.join(root, 'missing-agy.exe') };
+  const state = path.join(root, 'state-cli'); fs.mkdirSync(state);
+  const env = { ...process.env, ANTIGRAVITY_CONFIG_PATH: config, ANTIGRAVITY_MCP_STATE_HOME: state, AGY_PATH: path.join(root, 'missing-agy.exe') };
   const failure = await promisify(execFile)(process.execPath, [path.resolve('dist/index.js'), '--doctor'], { env, windowsHide: true, timeout: 30000 })
     .then(() => assert.fail('doctor must exit non-zero'), (error: { code: number; stdout: string }) => error);
   assert.equal(failure.code, 1);
@@ -69,5 +72,40 @@ test('--doctor prints JSON, exits non-zero for invalid config and registers no M
   assert.equal(report.ok, false); assert.equal(check(report, 'config').ok, false);
   assert.match(String(check(report, 'config').detail.error), /INVALID_CONFIG/); assert.equal(check(report, 'config').detail.path, config);
   assert.equal(check(report, 'stateDir').ok, true);
+  assert.equal(check(report, 'stateDir').detail.atomicHardLinks, true);
+  assert.deepEqual(fs.readdirSync(state), []);
   assert(!/"jsonrpc"/.test(failure.stdout));
+});
+
+
+test('doctor probes the existing lease directory and diagnoses unavailable hard links without residue', async t => {
+  const state = path.join(root, 'state-no-links'), leases = path.join(state, '.gemini', 'antigravity-mcp-leases');
+  fs.mkdirSync(leases, { recursive: true });
+  let probed: string | undefined;
+  t.mock.method(fs, 'linkSync', (_source: string, target: string) => {
+    probed = path.dirname(path.dirname(target));
+    throw Object.assign(new Error('state volume refused a hard link'), { code: 'EPERM' });
+  });
+  await withEnv({ ANTIGRAVITY_MCP_STATE_HOME: state }, async () => {
+    const report = await runDoctor({ cliPath: process.execPath, cliArgsPrefix: [fakeCli('no-links')], platform: 'linux' });
+    assert.equal(probed, fs.realpathSync.native(leases));
+    const stateCheck = check(report, 'stateDir');
+    assert.equal(stateCheck.ok, false);
+    assert.equal(stateCheck.detail.errorCode, 'STATE_HARDLINK_UNAVAILABLE');
+    assert.deepEqual(fs.readdirSync(leases), []);
+  });
+});
+
+
+test('doctor does not ignore an invalid task-record directory even if the lease directory is usable', async () => {
+  const state = path.join(root, 'state-bad-task-dir'), gemini = path.join(state, '.gemini');
+  const leases = path.join(gemini, 'antigravity-mcp-leases');
+  fs.mkdirSync(leases, { recursive: true });
+  fs.writeFileSync(path.join(gemini, 'antigravity-mcp-jobs-v1'), 'not a directory');
+  await withEnv({ ANTIGRAVITY_MCP_STATE_HOME: state }, async () => {
+    const report = await runDoctor({ cliPath: process.execPath, cliArgsPrefix: [fakeCli('bad-job-dir')], platform: 'linux' });
+    assert.equal(check(report, 'stateDir').ok, false);
+    assert.equal(check(report, 'stateDir').detail.errorCode, 'STATE_DIR_UNAVAILABLE');
+    assert.deepEqual(fs.readdirSync(leases), []);
+  });
 });

@@ -12,9 +12,6 @@ const formatArg = (a: unknown): string => {
 };
 
 export const logger = {
-  info: (...args: unknown[]) => {
-    process.stderr.write(`[INFO] ${args.map(formatArg).join(' ')}\n`);
-  },
   warn: (...args: unknown[]) => {
     process.stderr.write(`[WARN] ${args.map(formatArg).join(' ')}\n`);
   },

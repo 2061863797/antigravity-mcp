@@ -125,7 +125,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 }
 ```
 
-`read_only: true` 由 agy 钩子硬性拦截写文件和有副作用的命令（见“只读模式”）。`timeout_minutes` 设得比客户端单次工具超时略短；到期返回 `RUNNING` 和 `taskId`，任务继续，再用下面的 `wait_for: "terminal"` 等到结束。
+`read_only: true` 只用 AGY 原生读取和搜索工具，不允许终端和编辑（见“只读模式”）。`timeout_minutes` 设得比客户端单次工具超时略短；到期返回 `RUNNING` 和 `taskId`，任务继续，再用下面的 `wait_for: "terminal"` 等到结束。
 
 ### 后台编码
 
@@ -231,7 +231,7 @@ MCP 在任务完成时**不会**主动通知调用方（上面的 Claude Code �
 | `effort` | 配置的默认强度 | `low` / `medium` / `high` / `xhigh` / `max` |
 | `cli_mode` | `accept-edits` | 需要规划流程时传 `plan` |
 | `auto_approve` | `true` | 自动批准命令和文件写入；`false` 时遵循本机 agy 的权限配置 |
-| `read_only` | `false` | 仅 `antigravity_ask`：只允许读文件、搜索和只读命令，其余被拒绝 |
+| `read_only` | `false` | 仅 `antigravity_ask`：只允许原生读取、搜索及进度工具；终端和编辑不可用 |
 | `async_mode` | `false` | `true` 时立即返回 `taskId`；完成时没有通知 |
 | `timeout_minutes` | 不限 | 只限制同步等待时长；到期返回 `taskId`，任务继续运行。建议设为略小于客户端工具超时 |
 | `execution_timeout_minutes` | 不限 | 限制任务本身的执行时长；到期停止任务 |
@@ -287,11 +287,11 @@ MCP 在任务完成时**不会**主动通知调用方（上面的 Claude Code �
 ## 安全与运行边界
 
 - **默认自动审批**：agy 执行命令和写文件不再逐项确认（相当于 agy 的 `--dangerously-skip-permissions`，同时启用 `--sandbox`）。需要逐项确认时传 `auto_approve: false`，或在配置中设置 `defaultAutoApprove: false`。
-- **只读模式**：`antigravity_ask` 传 `read_only: true` 时，MCP 会在 agy 全局插件目录 `~/.gemini/config/plugins/antigravity-mcp-readonly/` 安装一个 PreToolUse 钩子（首次使用时自动安装，内容不变时不改动）。钩子只在 MCP 启动的只读任务中生效：允许读文件、搜索和只读命令（如 `git status/diff/log/show`、`rg`、`Get-Content`、`Select-String`），拒绝写文件、编辑、MCP 工具和其他命令，也拒绝重定向、`;`/`&&` 串联和脚本块。你平时直接使用 agy 时，钩子立即退出、不输出任何内容，不改变 agy 的行为。只读任务如果观察到写类工具执行成功，或 agy 根本没有调用钩子（例如插件被手动禁用），结果判为失败（`READONLY_VIOLATION` / `READONLY_GUARD_UNAVAILABLE`），不会当作成功。
+- **只读模式**：仅 `antigravity_ask` 支持 `read_only: true`。只使用 AGY 自带的读文件、搜索和进度工具；PreToolUse 钩子实际运行时会拒绝全部终端命令（包括 `git status`、`rg` 和 `Get-Content`），以及编辑、写入与未明确允许的工具。MCP 在 `~/.gemini/config/plugins/antigravity-mcp-readonly/` 准备守卫，直接使用 AGY 或普通委派时它不改变行为。**这不是系统级权限**：宿主可能不执行钩子或在钩子执行错误时继续；观察到执行成功的禁止工具，或禁止步骤只有普通错误、未结束、无法与同一会话和步骤的明确拒绝对应，或工具运行但审计缺失/损坏时，不报告只读成功（`READONLY_VIOLATION` / `READONLY_GUARD_UNAVAILABLE`），也不自动回滚。必须强制无写入时，应另用操作系统的只读挂载或写保护。
 - **不传 `read_only` 的 `ask` 不是只读保护**：它只靠提示词要求 agent 不改文件。能完整取得 git 快照时，结果会附带 `workspaceChanged`；有变化时，`workspaceChangeSummary` 列出最多 20 个仓库根目录相对路径。检查包括 HEAD、暂存内容，以及已有脏文件和未跟踪文件的内容变化；Git 忽略的文件不在检查范围内。无法完整读取时省略这些字段，不能据此认为目录没有变化。这只说明运行期间工作区有变化，不能确定是 agent 改的（你或编辑器也可能同时在改）。这项检查不拦截也不回滚。
-- **直接在真实目录执行**：同一目录及其父子目录同一时间只能跑一个任务，不同目录可以并行。这种互斥不阻止其他软件修改文件。
+- **直接在真实目录执行**：同一目录及其父子目录同一时间只能跑一个任务，不同目录可以并行。父 Agent 和外部编辑器仍可写入。委派期间请避免同时修改相同的文件，任务结束后再核对差异和运行测试。
 - **禁止作为工作目录**：磁盘根目录、用户主目录本身（子目录可以）、Windows 系统目录和 Program Files，以及 POSIX 的 `/etc`、`/usr`、`/bin`、`/sbin`、`/lib`、`/var`、`/System`、`/Library`、`/private` 及其子目录。临时目录位于这些目录下时同样禁止；例如 macOS 的 `/private/var`。判断基于真实路径，符号链接无法绕过。
-- **失败也保留改动**：失败、取消和超时都不回滚文件。确认进程全部停止后才解除目录占用；无法确认时会明确报告，可以再次取消。
+- **失败也保留改动**：失败、取消和超时都不回滚文件。Windows 在启动前持久登记可能开始执行，独立见证确认该次 Job 的活动进程为零后才允许回收已启动的工作区租约。交接、启动登记和回收会核对同一租约的世代；过期观测不授权删除当前记录。PID 消失、任务终态和经过一段时间都不是退出凭据；若缺失或不匹配，保留占用并报告 `PROCESS_TERMINATION_UNCONFIRMED`。
 - **任务独立于客户端**：任务由独立的 worker 进程执行，客户端断开或重启后，仍能用原 `taskId` 查询和取消。电脑重启后任务不会自动恢复。
 - **进程清理**：
   - Windows：用 Job Object 清理整个进程树，并核对进程身份，避免误杀复用了同一 PID 的进程。
@@ -310,7 +310,7 @@ MCP 在任务完成时**不会**主动通知调用方（上面的 Claude Code �
 | --- | --- |
 | `antigravity-mcp-jobs-v1/` | 任务记录和完整结果；运行中的任务全部保留，已完成的保留最近 100 个 |
 | `antigravity-mcp-conversations-v3/` | 会话与工作目录的绑定关系 |
-| `antigravity-mcp-leases/` | 目录占用记录 |
+| `antigravity-mcp-leases/` | 工作区租约、短期协调记录与 Windows Job 退出凭据；`--doctor` 会在配置的本机状态目录实际验证原子硬链接并清理探测文件 |
 | `antigravity-mcp-logs/` | 开启 `debug_log` 时的原始输出 |
 | `antigravity-mcp-bin/` | Windows 任务启动脚本（自动生成，内容校验后才使用） |
 
@@ -321,7 +321,10 @@ MCP 在任务完成时**不会**主动通知调用方（上面的 Claude Code �
 | `AGY_NOT_FOUND` | 安装 agy，或用 `AGY_PATH` 指向它的可执行文件 |
 | `AGY_VERSION_UNSUPPORTED` | 把 agy 升级到 1.1.15 或更高版本 |
 | `AGY_VERSION_UNREADABLE` | 检查 `agy --version` 能否正常输出；确认兼容后可设置 `ANTIGRAVITY_SKIP_VERSION_CHECK=1` |
-| `WORKSPACE_BUSY` | 该目录（或其父子目录）已有任务在运行，等它结束或先取消 |
+| `LEASE_RECORD_INVALID` | 保留出错的租约记录并核查路径、权限和进程状态，避免直接删除仍在使用的占用记录 |
+| `WORKSPACE_BUSY` | 该目录（或其父子目录）已有任务占用，等它结束或先取消 |
+| `LEASE_COORDINATION_BUSY` / `WORKSPACE_LEASE_GENERATION_CHANGED` | 租约正在交接或状态已更新。先查询已有任务，再决定是否重试 |
+| `STATE_HARDLINK_UNAVAILABLE` | 在与 MCP 相同的环境下运行 `--doctor`。状态目录必须在可写的本机卷上并支持原子硬链接（Windows 如 NTFS）；不要用别的状态目录绕过正在占用的工作区 |
 | `PROCESS_TERMINATION_UNCONFIRMED` | 无法确认进程已停止，再次调用取消；确认停止前不要重新提交 |
 | `CLI_QUOTA_EXHAUSTED` | 额度用完，等额度恢复后用原会话续接，或改由 agent 自己完成 |
 | `CLI_CONTENT_FILTERED` | Gemini 内容过滤拒绝了本次请求，正文是拒绝通知，不能算任务完成。保留结果、文件和会话，由用户决定是否调整任务后重新提交，不自动重试或换模型 |
@@ -336,7 +339,7 @@ MCP 在任务完成时**不会**主动通知调用方（上面的 Claude Code �
 
 ### Linux：手动清理升级前的任务
 
-当前版本会给每个 Linux 任务分配一个清理令牌，用来找回已经脱离进程树的后代进程。升级前创建的任务没有这个令牌：如果它的 worker 意外退出，服务无法确认是否还有残留进程，就会一直保持“停止未确认”并占用目录。这是有意的保守设计，需要人工确认后清理。只有 Linux 受影响，Windows 和 macOS 不会出现这种情况。
+当前版本会给每个 Linux 任务分配一个清理令牌，用来找回已经脱离进程树的后代进程。升级前创建的任务没有这个令牌：如果它的 worker 意外退出，服务无法确认是否还有残留进程，就会一直保持“停止未确认”并占用目录。这是有意的保守设计，需要人工确认后清理。该清理令牌和下列步骤仅适用于 Linux；Windows 请看下节。
 
 1. 确认没有正在运行的 agy 进程仍在使用该目录（把 `<工作目录>` 换成任务的实际执行目录）：
 
@@ -354,6 +357,12 @@ MCP 在任务完成时**不会**主动通知调用方（上面的 Claude Code �
    ```
 
 清理后，该目录可以重新提交任务，再查询这个旧 `taskId` 会返回 `TASK_NOT_FOUND`。已经产生的文件改动和会话记录都会保留；需要续接时，用原 `conversationId` 和原工作目录。
+
+### Windows：缺少 Job 停止凭据与旧版迁移
+
+- 升级前先在原客户端停止并确认所有任务结束，然后更换包、重连。同一状态目录不要混跑旧客户端与新版：旧版不会理解新退出凭据。旧双锁试验版留下的有效 Job 凭据可以识别；不会复用、安装或自动删除它的文件锁记录。如曾手动在 Codex 或 Claude 增加双锁写入钩子，请在旧任务退出后仅停用那组钩子，保留普通 MCP 与 Claude 完成唤醒设置。
+- 达到准备阶段且确认未尝试启动时，租约可以正常释放。已经尝试启动但没有有效凭据、旧版没有记录这类凭据，或突然断电/见证进程一起终止都不会自动放行。可先查询、重试取消；重启不会凭空生成旧 Job 的凭据。若 Windows 在创建挂起进程和加入 Job 之间被强制中断，未执行的进程可能需要人工核对；没有充分证据仍不自动解锁。
+- 如果原版本已无法给出凭据，只能由操作者确认这是同一台机器的旧任务、所有相关执行进程均已停止之后，备份并单独移出与该任务 ID 对应的工作区租约记录。保留任务、会话和项目文件。不要仅凭 PID 不存在、等待超时或状态页面显示失败清理占用。
 
 ## 更新
 
@@ -373,6 +382,8 @@ npm run build
 npm ci
 npm run check
 ```
+
+用 `npm test -- --test-name-pattern "关键词"` 跑定向测试。测试入口会为 worker 创建临时主目录，隔离 agy 插件和任务状态。直接用 `node --test` 调用测试文件会绕过这一层隔离。插件 ZIP 仅裁剪运行时内的 TypeScript 文件和源码映射，本地构建及 npm 包仍保留声明和映射。
 
 `check` 依次执行构建、测试代码类型检查和全部回归测试。测试使用假的 agy，不调用真实模型。Windows 是主要验证平台，部分仅适用于 POSIX 的用例在 Windows 上会跳过。
 

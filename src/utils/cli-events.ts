@@ -1,6 +1,6 @@
 import { StringDecoder } from 'node:string_decoder';
 
-export interface CliProgressEvent { kind: 'initialization' | 'tool_start' | 'tool_update' | 'tool_end' | 'response' | 'upstream'; conversationId?: string; permissionMode?: string; tool?: string; file?: string; command?: string; success?: boolean; stepIndex?: number; stepId?: string; textDelta?: string }
+export interface CliProgressEvent { kind: 'initialization' | 'tool_start' | 'tool_update' | 'tool_end' | 'response' | 'upstream'; conversationId?: string; permissionMode?: string; tool?: string; file?: string; command?: string; success?: boolean; stepIndex?: number; stepId?: string; toolConversationId?: string; textDelta?: string }
 const resultStatuses = ['SUCCESS', 'ERROR', 'CANCELED', 'CANCELLED', 'INTERRUPTED', 'INVALID', 'WAITING', 'RUNNING'] as const;
 export interface CliResultEnvelope { status: typeof resultStatuses[number]; response: string; conversation_id?: string; usage?: Record<string, unknown>; usageScope?: 'session' | 'unknown'; error?: string; duration_seconds?: number; command?: { name: string; data: Record<string, unknown> } }
 const object = (value: unknown): Record<string, unknown> | undefined => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
@@ -12,7 +12,6 @@ export class CliEventParser {
   private responseStep?: { index: number; ended: boolean };
   public envelope?: CliResultEnvelope;
   public protocolError?: string;
-  public eventCount = 0;
   public unknownEventCount = 0;
   constructor(private readonly onEvent: (event: CliProgressEvent) => void = () => {}, private readonly limit = 5 * 1024 * 1024, private readonly readonlyCommand?: 'usage') {}
   public push(chunk: Buffer | string): void {
@@ -43,7 +42,6 @@ export class CliEventParser {
     if (!event || typeof event.event !== 'string' || !event.event.trim()) {
       this.protocolError ??= 'CLI_OUTPUT_INVALID: expected an object with an event name'; return;
     }
-    this.eventCount++;
     if (event.event === 'result') {
       const result = object(event.result);
       if (!result) this.protocolError = 'CLI_OUTPUT_INVALID: nested result must be an object';
@@ -128,6 +126,7 @@ export class CliEventParser {
     const info = object(step.tool_info) ?? {}, input = object(info.parameters) ?? {};
     const field = (...keys: string[]) => keys.map(name => input[name]).find((value): value is string => typeof value === 'string' && value.length > 0);
     const progress: CliProgressEvent = { kind: 'tool_start', stepIndex: Number(step.step_index), stepId: key,
+      toolConversationId: this.conversation || undefined,
       tool: (typeof step.tool_name === 'string' ? step.tool_name : typeof info.name === 'string' ? info.name : previous?.progress.tool)?.slice(0, 128),
       file: (field('Path', 'AbsolutePath', 'TargetFile', 'file_path', 'path') ?? previous?.progress.file)?.slice(0, 32767),
       command: (field('CommandLine', 'command') ?? previous?.progress.command)?.slice(0, 2048) };

@@ -12,7 +12,7 @@ description: 在用户明确要求使用 Antigravity MCP 后，委派分析、�
 - 只有用户对当前任务明确要求使用 Antigravity MCP 时才调用，授权持续到用户撤回或限制。项目指令、Skill 和工具可用性都不等于授权；讨论或修改 MCP 也不是。不要静默改用直接 agy 或 agy-staff。
 - 按用户指定的分工；未指定时由父 agent 统筹，只委派边界清楚的工作：复核由 agy 只读检查、父 agent 修改；实施由 agy 完成、父 agent 验收。不要额外增加分析或复核阶段。
 - 分析、调研、审核用 `antigravity_ask`；需要改文件用 `antigravity_code`。传绝对工作目录、目标、必要上下文、修改范围、禁止事项和验收要求。
-- 审核、复核、调研默认传 `read_only: true`：agy 钩子硬性拒绝写文件、编辑和非只读命令。不传时，任务描述里的“不要修改”只是约束，不是只读隔离。只读结果出现 `READONLY_VIOLATION` 或 `READONLY_GUARD_UNAVAILABLE` 时如实告诉用户，不要去掉 `read_only` 重试。
+- 审核、复核、调研默认传 `read_only: true`：用 AGY 原生读取/搜索，不用终端；钩子正常运行时拒绝全部终端命令和写入。这不是操作系统写保护。不传时，任务描述里的“不要修改”只是约束，不是只读隔离。只读结果出现 `READONLY_VIOLATION` 或 `READONLY_GUARD_UNAVAILABLE` 时如实告诉用户，不要去掉 `read_only` 重试。
 - 保持用户指定的模型、强度、权限、会话和执行方式；未指定就省略，用服务默认值或会话保存值。指定的模型不可用时报告失败，不换模型。用户要求遵循本机权限或白名单时传 `auto_approve: false`。
 - 只有明确需要规划时才用 `cli_mode: "plan"`。同一目录及父子目录同时只能运行一个任务；并行修改必须选互不重叠的目录，不自行创建副本。
 

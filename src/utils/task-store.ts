@@ -3,14 +3,25 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { z } from 'zod';
-import { ResultSchema } from './register-tool.js';
+import { ResultSchema } from './task-result.js';
+import { logger } from './logger.js';
 
 export const stateHome = (): string => {
   const directory = process.env.ANTIGRAVITY_MCP_STATE_HOME ?? os.homedir();
   if (!path.isAbsolute(directory)) throw new Error('INVALID_CONFIG: state home must be absolute');
   return directory;
 };
-const root = () => path.join(stateHome(), '.gemini', 'antigravity-mcp-jobs-v1');
+export const taskStateDirectory = () => path.join(stateHome(), '.gemini', 'antigravity-mcp-jobs-v1');
+const root = taskStateDirectory;
+export const workspaceLeaseDirectory = () => path.join(stateHome(), '.gemini', 'antigravity-mcp-leases');
+
+export function localWorkspaceStateDirectory(directory: string): string {
+  const resolved = fs.realpathSync.native(directory);
+  if (process.platform === 'win32' && resolved.startsWith('\\\\')) {
+    throw new Error('STATE_HARDLINK_UNAVAILABLE: 工作区租约需要本机卷，不支持 Windows 网络路径：' + resolved);
+  }
+  return resolved;
+}
 const RecordSchema = z.object({ version: z.literal(1), result: ResultSchema, startedAt: z.number().nonnegative(),
   childPids: z.array(z.number().int().positive()), ownerPid: z.number().int().positive(), workerPid: z.number().int().positive().nullable(),
   ownerCreatedAt: z.string().regex(/^[0-9]{1,30}$/).optional(), workerCreatedAt: z.string().regex(/^[0-9]{1,30}$/).optional(),
@@ -19,23 +30,19 @@ const RecordSchema = z.object({ version: z.literal(1), result: ResultSchema, sta
   token: z.string().uuid(), ready: z.boolean(), heartbeatAt: z.number().nonnegative(),
   lease: z.object({ file: z.string(), token: z.string().uuid() }).nullable() }).strict();
 export type StoredTask = z.infer<typeof RecordSchema>;
-export function taskFile(id: string, kind = 'task'): string {
+function taskPath(id: string, suffix: string): string {
   if (!/^[a-zA-Z0-9_-]{1,200}$/.test(id)) throw new Error('INVALID_TASK_ID');
-  return path.join(root(), id + '.' + kind + '.json');
+  return path.join(root(), id + '.' + suffix);
 }
-// 运行中持续追加的文字与进度记录；进程被结束后仍可从这里取回部分结论。
-export function partialFile(id: string): string {
-  if (!/^[a-zA-Z0-9_-]{1,200}$/.test(id)) throw new Error('INVALID_TASK_ID');
-  return path.join(root(), id + '.partial.md');
-}
-// 终态结果已经由工具返回给调用方时写入标记；Claude Code 的完成唤醒钩子据此跳过重复唤醒。
-export function collectedFile(id: string): string { return partialFile(id).replace(/\.partial\.md$/, '.collected'); }
+export const taskFile = (id: string, kind: 'task' | 'launch' | 'cancel' = 'task') => taskPath(id, kind + '.json');
+export const partialFile = (id: string) => taskPath(id, 'partial.md');
+export const guardLogFile = (id: string) => taskPath(id, 'readonly.log');
+export const collectedFile = (id: string) => taskPath(id, 'collected');
+// 已返回过终态结果的任务跳过 Claude Code 重复唤醒。
 export function markCollected(id: string): void {
   try { fs.writeFileSync(collectedFile(id), new Date().toISOString(), { mode: 0o600 }); } catch { /* 标记失败只会多一次唤醒。 */ }
 }
 export function isCollected(id: string): boolean { return fs.existsSync(collectedFile(id)); }
-// 只读守卫每次判定追加一行，用来确认 agy 确实调用了守卫。
-export function guardLogFile(id: string): string { return partialFile(id).replace(/\.partial\.md$/, '.readonly.log'); }
 // 读取部分结论的尾部；文件不存在或不可读时返回 null，不影响任务状态。
 export function readPartialTail(id: string, maxChars = 8000): string | null {
   try {
@@ -48,11 +55,37 @@ export function readPartialTail(id: string, maxChars = 8000): string | null {
     } finally { fs.closeSync(fd); }
   } catch { return null; }
 }
-export function writeJson(file: string, data: unknown): void {
+// 首次发布租约和工作区协调记录时只能创建新记录。进程中途退出，其他进程最多看到不参与读取的临时文件。
+export function publishNewJson(file: string, data: unknown): boolean {
+  return publishNewText(file, JSON.stringify(data));
+}
+
+export function publishNewText(file: string, text: string): boolean {
+  const temporary = path.join(path.dirname(file), crypto.randomUUID() + '.tmp');
+  const fd = fs.openSync(temporary, 'wx', 0o600);
+  try {
+    try { fs.writeFileSync(fd, text); fs.fsyncSync(fd); }
+    finally { fs.closeSync(fd); }
+    try { fs.linkSync(temporary, file); return true; }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
+      throw new Error('STATE_HARDLINK_UNAVAILABLE: 无法在状态目录中原子创建硬链接 ' + path.dirname(file) + ' (' + String(error) + ')', { cause: error });
+    }
+  } finally {
+    // 临时文件清理失败不影响已发布的工作区记录。
+    try { fs.unlinkSync(temporary); } catch (error) { logger.warn('Temporary workspace record cleanup failed:', error); }
+  }
+}
+
+export function writeJson(file: string, data: unknown, settings: { durable?: boolean } = {}): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const temporary = file + '.' + crypto.randomUUID() + '.tmp';
   try {
-    fs.writeFileSync(temporary, JSON.stringify(data), { flag: 'wx', mode: 0o600 });
+    const text = JSON.stringify(data);
+    if (settings.durable) {
+      const fd = fs.openSync(temporary, 'wx', 0o600);
+      try { fs.writeFileSync(fd, text); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    } else fs.writeFileSync(temporary, text, { flag: 'wx', mode: 0o600 });
     for (let attempt = 0; ; attempt++) {
       try { fs.renameSync(temporary, file); break; }
       catch (error) {
@@ -92,8 +125,10 @@ export function readTask(id: string): StoredTask | undefined {
 }
 export function pruneTasks(): void {
   if (!fs.existsSync(root())) return;
+  const filenames = fs.readdirSync(root()).filter(name => name.endsWith('.task.json'));
+  if (filenames.length <= 100) return; // There cannot be over 100 completed tasks in this snapshot.
   const completed: StoredTask[] = [];
-  for (const file of fs.readdirSync(root()).filter(name => name.endsWith('.task.json'))) {
+  for (const file of filenames) {
     try { const record = readTask(file.slice(0, -10)); if (record && record.result.status !== 'RUNNING') completed.push(record); }
     catch { /* 损坏记录保留，不能当作普通缓存删除。 */ }
   }
@@ -122,7 +157,7 @@ export function readCancellation(task: StoredTask): z.infer<typeof CancelSchema>
   }
 }
 export function removeTaskInput(id: string): void {
-  for (const kind of ['launch', 'cancel']) {
+  for (const kind of ['launch', 'cancel'] as const) {
     try { fs.unlinkSync(taskFile(id, kind)); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   }

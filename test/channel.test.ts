@@ -14,10 +14,12 @@ const temporaryRoot = testTempRoot(), suite = fs.mkdtempSync(path.join(temporary
 const home = path.join(suite, 'home'); fs.mkdirSync(home);
 (os as unknown as { homedir: () => string }).homedir = () => home;
 const starts = path.join(suite, 'starts'); process.env.TEST_MODEL_STARTS = starts;
-const { executeAgy, validateCommandLine, waitForTask } = await import('../src/agy-executor.js');
+const { executeAgy, waitForTask } = await import('../src/agy-executor.js');
+const { validateCommandLine } = await import('../src/agy-command.js');
 const { taskTracker, TaskTracker } = await import('../src/utils/task-tracker.js');
 const { acquireWorkspaceLease, releaseWorkspaceLease } = await import('../src/utils/workspace-lease.js');
-const { runManagedProcess, startWindowsWorker } = await import('../src/utils/managed-process.js');
+const { runManagedProcess } = await import('../src/utils/managed-process.js');
+const { startWindowsWorker } = await import('../src/utils/windows-job.js');
 const { isProcessAlive, killProcessTree } = await import('../src/utils/process-killer.js');
 const { captureCreatedAt, identityState } = await import('../src/utils/process-identity.js');
 const { ConfigManager } = await import('../src/utils/config-manager.js');
@@ -44,7 +46,8 @@ const workerFault = async <T>(operation: 'renameSync' | 'unlinkSync', needle: st
   const marker = write(suite, crypto.randomUUID() + '.fault', 'enabled');
   const preload = write(suite, crypto.randomUUID() + '.mjs', "import fs from 'node:fs';if(process.argv.some(value=>/task-worker\\.(ts|js)$/.test(value))){const original=fs." + operation +
     ";fs." + operation + "=(...args)=>{if(fs.existsSync(" + JSON.stringify(marker) + ")&&String(args[" + (operation === 'renameSync' ? 1 : 0) + "]).includes(" + JSON.stringify(needle) +
-    "))throw Object.assign(new Error(" + JSON.stringify(operation === 'unlinkSync' ? 'LEASE_RELEASE_FAILED: injected worker refusal' : 'EACCES: injected worker refusal') + "),{code:'EACCES'});return original(...args)};}");
+    ")" + (operation === 'unlinkSync' ? "&&String(args[0]).endsWith('.json')" : "") +
+    ")throw Object.assign(new Error(" + JSON.stringify(operation === 'unlinkSync' ? 'LEASE_RELEASE_FAILED: injected worker refusal' : 'EACCES: injected worker refusal') + "),{code:'EACCES'});return original(...args)};}");
   const previous = process.env.NODE_OPTIONS; process.env.NODE_OPTIONS = (previous ?? '') + ' --import ' + pathToFileURL(preload).href;
   try { return await action(); }
   finally { fs.unlinkSync(marker); if (previous === undefined) delete process.env.NODE_OPTIONS; else process.env.NODE_OPTIONS = previous; }
@@ -212,9 +215,15 @@ test('stderr retains the real tail beyond five MiB and classifies its final quot
 });
 test('a launcher failure marker split across stderr chunks cannot produce a successful task', async () => {
   const result = await run(fixture('stderr-split-marker'), { stderrChunks: ['AGY_MCP_JOB_', 'FAILURE: injected diagnostic'] });
-  assert.equal(result.status, 'RUNNING'); assert.equal(result.errorCode, 'PROCESS_TERMINATION_UNCONFIRMED');
   assert.match(result.stderrTail, /AGY_MCP_JOB_FAILURE:/);
-  const stopped = await taskTracker.cancel(result.taskId!); assert.equal(stopped!.result.status, 'CANCELLED');
+  if (process.platform === 'win32') {
+    // The independently verified zero-count receipt proves stopping, not successful work.
+    assert.equal(result.status, 'ERROR'); assert.equal(result.errorCode, 'JOB_LAUNCHER_FAILED');
+    assert.equal(result.managedProcess, 'EXITED');
+  } else {
+    assert.equal(result.status, 'RUNNING'); assert.equal(result.errorCode, 'PROCESS_TERMINATION_UNCONFIRMED');
+    const stopped = await taskTracker.cancel(result.taskId!); assert.equal(stopped!.result.status, 'CANCELLED');
+  }
 });
 
 
@@ -302,7 +311,7 @@ test('background tasks terminated on exit turn a zero-exit success into a partia
   assert.equal(idleOnly.status, 'SUCCESS'); assert.equal(idleOnly.errorCode, null); assert.equal(idleOnly.response, '完整答案');
   const unrelated = await run(fixture('background-unrelated'), { stderr: 'loading workspace\nterminating session', response: '完整答案' });
   assert.equal(unrelated.status, 'SUCCESS'); assert.equal(unrelated.errorCode, null);
-  const { detectBackgroundAbort } = await import('../src/agy-executor.js');
+  const { detectBackgroundAbort } = await import('../src/worker-execution.js');
   assert.equal(detectBackgroundAbort(terminating), false);
   assert.equal(detectBackgroundAbort(idle.toUpperCase() + '\r\n' + terminating), true);
 });
@@ -712,6 +721,21 @@ test('stale unsubscribe cannot remove a reconnected listener or its watcher', ()
   }
   assert(!remote['watchers'].has(id));
 });
+test('sync waits surface an existing stop failure without waiting for a new revision', async () => {
+  const owner = new TaskTracker(), id = 'already-stopping';
+  const active = owner.create({ taskId: id, workspaceDir: suite });
+  owner.update(active, { currentPhase: 'STOPPING', errorCode: 'PROCESS_TERMINATION_UNCONFIRMED' });
+  owner.persist(active, true);
+  const controller = new AbortController();
+  try {
+    const waiting = waitForTask(taskTracker.get(id)!, { prompt: 'offline', workspaceDir: suite, requestSignal: controller.signal });
+    const result = await Promise.race([waiting, new Promise<undefined>(resolve => setImmediate(() => resolve(undefined)))]);
+    assert.equal(result?.errorCode, 'PROCESS_TERMINATION_UNCONFIRMED');
+  } finally {
+    controller.abort();
+    owner.finish(active, { status: 'CANCELLED', executionStatus: 'CANCELLED' });
+  }
+});
 test('synchronous remote waits report a missing task and release all subscriptions', async () => {
   const owner = new TaskTracker(), id = 'sync-removed-remote';
   const active = owner.create({ taskId: id, workspaceDir: suite });
@@ -903,6 +927,28 @@ test('Windows worker creation errors are explicit and do not start a model', { s
   await assert.rejects(startWindowsWorker(path.join(suite, 'missing-worker.exe'), [], suite, process.env), /WORKER_START_FAILED: Windows process creation returned/);
   assert.equal(startCount(), count);
 });
+test('Windows confirmed CLI creation failure makes the workspace reusable without leftover state', {
+  skip: process.platform !== 'win32'
+}, async () => {
+  const directory = fixture('known-cli-creation-failure'), previous = process.env.ANTIGRAVITY_SKIP_VERSION_CHECK;
+  const retain = path.join(home, '.gemini', 'antigravity-mcp-leases');
+  const list = () => fs.existsSync(retain) ? fs.readdirSync(retain).sort() : [];
+  const initial = list(), count = startCount();
+  process.env.ANTIGRAVITY_SKIP_VERSION_CHECK = '1';
+  try {
+    const result = await executeAgy({ prompt: 'FIXTURE:{}', workspaceDir: directory,
+      cliPath: path.join(directory, 'no-such-cli.exe'), requestWaitTimeoutMs: 25000 });
+    assert.equal(result.status, 'ERROR');
+    assert.equal(result.errorCode, 'JOB_LAUNCHER_FAILED');
+    assert.equal(startCount(), count);
+    assert.equal(acquireWorkspaceLease('after-cli-create-failure', directory), true);
+    releaseWorkspaceLease('after-cli-create-failure');
+    assert.deepEqual(list(), initial);
+  } finally {
+    if (previous === undefined) delete process.env.ANTIGRAVITY_SKIP_VERSION_CHECK;
+    else process.env.ANTIGRAVITY_SKIP_VERSION_CHECK = previous;
+  }
+});
 test('config stays read-only and rejects removed migration/cache fields', () => {
   const config = path.join(suite, 'config.json'), bytes = '{"defaultModel":"gemini-4-hydrogen","defaultEffort":"high"}';
   fs.writeFileSync(config, bytes); assert.deepEqual(new ConfigManager(config).getConfig(), JSON.parse(bytes)); assert.equal(fs.readFileSync(config, 'utf8'), bytes);
@@ -919,8 +965,11 @@ test('worker crash stops its process job and preserves session, files and the la
   await waitFor(() => fs.existsSync(path.join(workspace, 'grandchild.pid')) && !!taskTracker.get(started.taskId!)?.result.conversationId);
   const descendants = ['descendant.pid', 'grandchild.pid'].map(name => Number(fs.readFileSync(path.join(workspace, name), 'utf8')));
   await new Promise(resolve => setTimeout(resolve, 1100));
-  const record = readTask(started.taskId!)!, count = startCount(); assert(record.workerPid);
+  const record = readTask(started.taskId!)!, count = startCount(); assert(record.workerPid); assert(record.lease);
+  const proof = path.join(record.lease.file + '.windows-job', 'stopped');
+  assert(!fs.existsSync(proof));
   process.kill(record.workerPid, 'SIGKILL');
+  await waitFor(() => fs.existsSync(proof) && fs.readFileSync(proof, 'utf8') === record.lease!.token);
   const fresh = new TaskTracker();
   await waitFor(() => fresh.get(started.taskId!)?.result.status === 'ERROR');
   const stopped = fresh.report(fresh.get(started.taskId!)!);
@@ -929,7 +978,31 @@ test('worker crash stops its process job and preserves session, files and the la
   assert.equal(stopped.elapsedSeconds, fresh.report(fresh.get(started.taskId!)!).elapsedSeconds);
   assert.equal(startCount(), count); assert.equal(fs.readFileSync(path.join(workspace, 'a.txt'), 'utf8'), 'partial');
   for (const pid of descendants) assert.equal(await isProcessAlive(pid), false);
+  assert(!fs.existsSync(record.lease.file));
   assert.equal(acquireWorkspaceLease('crash-successor', workspace), true); releaseWorkspaceLease('crash-successor');
+});
+test('Windows Job observer confirms descendant exit after both worker and launcher are stopped', {
+  skip: process.platform !== 'win32'
+}, async () => {
+  const directory = fixture('worker-and-launcher-crash');
+  const result = await run(directory, { hang: true, descendants: true, grandchild: true }, { asyncMode: true });
+  const id = result.taskId!;
+  try {
+    await waitFor(() => fs.existsSync(path.join(directory, 'grandchild.pid')) && readTask(id)?.childPids.length === 1);
+    const children = ['descendant.pid', 'grandchild.pid'].map(file => Number(fs.readFileSync(path.join(directory, file), 'utf8')));
+    const stored = readTask(id)!;
+    assert(stored.workerPid); assert(stored.lease); assert(stored.childPids[0]);
+    const proof = path.join(stored.lease.file + '.windows-job', 'stopped');
+    assert(!fs.existsSync(proof));
+    process.kill(stored.childPids[0], 'SIGKILL');
+    process.kill(stored.workerPid, 'SIGKILL');
+    await waitFor(() => fs.existsSync(proof) && fs.readFileSync(proof, 'utf8') === stored.lease!.token);
+    for (const pid of children) assert.equal(await isProcessAlive(pid), false);
+    const fresh = new TaskTracker();
+    await waitFor(() => fresh.get(id)?.result.errorCode === 'WORKER_INTERRUPTED');
+    assert.equal(acquireWorkspaceLease('dual-crash-successor', directory), true);
+    releaseWorkspaceLease('dual-crash-successor');
+  } finally { await taskTracker.cancel(id); }
 });
 test('corrupt durable records fail explicitly without launching or overwriting a task', async () => {
   const result = await run(fixture('record-corruption')), file = taskFile(result.taskId!), bytes = fs.readFileSync(file, 'utf8'), count = startCount();
@@ -1013,6 +1086,13 @@ test('tracking callback failure stops the launched process instead of orphaning 
     onSpawn: value => { pid = value; throw new Error('tracking failed'); }
   });
   assert.equal(result.stopped, true); assert.match(result.error!, /PROCESS_TRACKING_FAILED/); assert.equal(await isProcessAlive(pid), false);
+});
+test('a failed exit callback reports the tracking error without denying the verified stop', async () => {
+  const result = await runManagedProcess(process.execPath, ['-e', 'process.exit(0)'], {
+    onExit: () => { throw new Error('lease update failed'); }
+  });
+  assert.equal(result.stopped, true);
+  assert.match(result.error ?? '', /PROCESS_TRACKING_FAILED: lease update failed/);
 });
 test('cross-process leases reject overlapping work and reclaim a dead owner', async () => {
   const workspace = fixture('cross-process'), runner = path.join(suite, 'lease-holder.mjs');

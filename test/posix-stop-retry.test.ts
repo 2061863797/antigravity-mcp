@@ -41,7 +41,11 @@ function fixture(t: TestContext, name: string, withToken = true) {
   const id = 'task_' + name, token = withToken ? crypto.randomUUID() : undefined;
   const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
   Object.defineProperty(process, 'platform', { value: 'linux' });
-  t.after(() => Object.defineProperty(process, 'platform', originalPlatform));
+  let cleanFixture = () => {};
+  t.after(() => {
+    try { cleanFixture(); }
+    finally { Object.defineProperty(process, 'platform', originalPlatform); }
+  });
   const dead = process.pid + 100, escaped = process.pid + 101;
   let alive = true, scanFailed = false;
   const signals: { pid: number; name: string }[] = [];
@@ -72,7 +76,7 @@ function fixture(t: TestContext, name: string, withToken = true) {
   tracker.update(task, { executionStarted: true, currentPhase: 'STOPPING', response: 'kept partial',
     errorCode: 'PROCESS_TERMINATION_UNCONFIRMED', executionStatus: 'PROCESS_TERMINATION_UNCONFIRMED' });
   tracker.persist(task, true);
-  t.after(() => { tracker.persist(task, true); releaseWorkspaceLease(id); });
+  cleanFixture = () => { tracker.persist(task, true); releaseWorkspaceLease(id); };
   return { id, token, dead, escaped, task, tracker, workspace, lease, signals,
     setScanFailed: (value: boolean) => { scanFailed = value; }, stopEscaped: () => { alive = false; } };
 }

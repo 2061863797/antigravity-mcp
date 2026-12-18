@@ -23,14 +23,16 @@ function checkTree(target) {
   if (stat.isSymbolicLink()) throw new Error(`不处理链接：${target}`);
   if (stat.isDirectory()) for (const entry of fs.readdirSync(target)) checkTree(path.join(target, entry));
 }
-function copy(source, target) {
+function copy(source, target, runtimeOnly = false) {
   const stat = fs.lstatSync(source);
   if (stat.isSymbolicLink()) throw new Error(`不复制链接：${source}`);
   if (stat.isDirectory()) {
     fs.mkdirSync(target, { recursive: true });
-    for (const entry of fs.readdirSync(source)) copy(path.join(source, entry), path.join(target, entry));
-  } else if (stat.isFile()) fs.copyFileSync(source, target);
-  else throw new Error(`不复制特殊文件：${source}`);
+    for (const entry of fs.readdirSync(source)) copy(path.join(source, entry), path.join(target, entry), runtimeOnly);
+  } else if (stat.isFile()) {
+    // 插件只运行已构建的 JS；保留依赖的代码、数据和许可证，省去 TS 源码、声明和调试映射。
+    if (!runtimeOnly || !/\.(?:[cm]?ts|map)$/.test(source)) fs.copyFileSync(source, target);
+  } else throw new Error(`不复制特殊文件：${source}`);
 }
 function removeOwned(target) {
   const relative = path.relative(output, target);
@@ -48,7 +50,7 @@ function npmCli() {
   return found;
 }
 
-for (const file of ['dist/index.js', 'dist/task-worker.js', 'dist/hook-wait.js','config.json', 'LICENSE', 'plugin/skills/antigravity-delegation/SKILL.md', 'plugin/install.ps1']) {
+for (const file of ['dist/index.js', 'dist/task-worker.js', 'dist/hook-wait.js', 'config.json', 'LICENSE', 'plugin/skills/antigravity-delegation/SKILL.md', 'plugin/install.ps1']) {
   if (!fs.existsSync(path.join(root, file))) throw new Error(`缺少 ${file}；先构建并准备插件。`);
 }
 const manifest = JSON.parse(fs.readFileSync(path.join(root, 'plugin/plugin.json'), 'utf8'));
@@ -74,7 +76,7 @@ try {
   const runtime = path.join(plugin, 'runtime');
   fs.mkdirSync(runtime, { recursive: true });
   for (const entry of ['plugin.json', 'mcp.json', 'skills']) copy(path.join(root, 'plugin', entry), path.join(plugin, entry));
-  for (const entry of ['config.json', 'LICENSE', 'dist', 'node_modules']) copy(path.join(npmPackage, entry), path.join(runtime, entry));
+  for (const entry of ['config.json', 'LICENSE', 'dist', 'node_modules']) copy(path.join(npmPackage, entry), path.join(runtime, entry), true);
   copy(path.join(root, 'LICENSE'), path.join(plugin, 'LICENSE'));
   copy(path.join(root, 'LICENSE'), path.join(bundle, 'LICENSE'));
   const { name: runtimeName, version, description, type, main, engines, license, dependencies } = pkg;

@@ -56,6 +56,7 @@ test('Windows plugin ZIP relocates with metadata, production dependencies and or
   assert(listing.every(entry => entry.startsWith(name + '/')));
   // 仅运行代码与依赖可进入 runtime，不夹带开发源码、用户状态或诊断目录。
   const prefix = `${name}/plugins/antigravity-mcp/runtime/`;
+  assert(!listing.some(entry => entry.startsWith(prefix) && /\.(?:[cm]?ts|map)$/.test(entry)), 'runtime contains build-only files');
   for (const entry of listing.filter(entry => entry.startsWith(prefix) && entry !== prefix)) {
     assert(['package.json', 'config.json', 'LICENSE', 'dist', 'node_modules'].includes(entry.slice(prefix.length).split('/')[0]), entry);
   }
@@ -74,12 +75,16 @@ test('Windows plugin ZIP relocates with metadata, production dependencies and or
   assert.equal(path.resolve(directory, marketplace.plugins[0].source.path), plugin);
   assert.equal(manifest.name, 'antigravity-mcp'); assert.equal(manifest.version, '2.1.2');
   assert.equal(manifest.extensions['com.openai'].interface.displayName, 'Antigravity MCP');
+  assert(!('hooks' in manifest.extensions['com.openai']));
   // Claude Code 清单与 Codex 清单指向同一个插件目录和同一个运行时入口。
   const claudeMarketplace = read(path.join(directory, '.claude-plugin/marketplace.json'));
   const claudeManifest = read(path.join(plugin, '.claude-plugin/plugin.json'));
   assert.equal(claudeMarketplace.name, 'antigravity-local'); assert.equal(claudeMarketplace.plugins[0].name, 'antigravity-mcp');
   assert.equal(path.resolve(directory, claudeMarketplace.plugins[0].source), plugin);
   assert.equal(claudeManifest.name, 'antigravity-mcp'); assert.equal(claudeManifest.version, '2.1.2');
+  assert.deepEqual(Object.keys(claudeManifest.hooks), ['PostToolUse']);
+  assert.equal(claudeManifest.hooks.PostToolUse.length, 1);
+  assert.equal(claudeManifest.hooks.PostToolUse[0].hooks[0].asyncRewake, true);
   const claudeServer = claudeManifest.mcpServers.antigravity, codexServer = read(path.join(plugin, 'mcp.json')).mcpServers['antigravity-mcp'];
   assert.equal(claudeServer.command, codexServer.command);
   assert.deepEqual(claudeServer.args.map((arg: string) => arg.replaceAll('${CLAUDE_PLUGIN_ROOT}', plugin)),
@@ -114,7 +119,7 @@ test('Windows plugin ZIP relocates with metadata, production dependencies and or
     execute(path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe'),
       ['-NoProfile', '-NonInteractive', '-File', compiler, path.join(fakeDirectory, 'fake-agy-launcher.cs'), executable], temporary);
     const home = path.join(temporary, '用户 状态'), workspace = path.join(temporary, '项目 中文');
-    fs.mkdirSync(home); fs.mkdirSync(workspace);
+    fs.mkdirSync(path.join(home, 'AppData', 'Local'), { recursive: true }); fs.mkdirSync(workspace);
     fs.writeFileSync(path.join(workspace, 'a.txt'), 'source');
     const starts = path.join(temporary, 'starts.txt');
     const server = read(path.join(plugin, 'mcp.json')).mcpServers['antigravity-mcp'];
@@ -124,7 +129,7 @@ test('Windows plugin ZIP relocates with metadata, production dependencies and or
       const client = new Client({ name: 'relocated-plugin-test', version: '1' });
       const env: Record<string, string> = {
         PATH: process.env.PATH ?? '', SystemRoot: process.env.SystemRoot ?? 'C:\\Windows',
-        TEMP: temporary, TMP: temporary, ANTIGRAVITY_MCP_STATE_HOME: home,
+        TEMP: temporary, TMP: temporary, HOME: home, USERPROFILE: home, ANTIGRAVITY_MCP_STATE_HOME: home,
         AGY_PATH: executable, PLUGIN_TEST_NODE: process.execPath,
         PLUGIN_TEST_FAKE_SCRIPT: path.join(fakeDirectory, 'fake-agy-launcher.mjs'), TEST_MODEL_STARTS: starts,
       };
@@ -190,6 +195,7 @@ test('Windows plugin ZIP relocates with metadata, production dependencies and or
       assert.equal(complete.response, code.response); assert.equal(complete.status, 'SUCCESS');
       assert.equal(fs.readFileSync(starts, 'utf8').trim().split('\n').length, 4, '重连和查询不重跑模型');
       assert(fs.readdirSync(path.join(home, '.gemini/antigravity-mcp-jobs-v1')).some(file => file.endsWith('.task.json')));
+      assert(!fs.existsSync(path.join(home, '.gemini/config/plugins')), '普通任务不应安装任何 AGY 守卫插件');
       assert.deepEqual(fs.readdirSync(plugin).sort(), ['.claude-plugin', 'LICENSE', 'mcp.json', 'plugin.json', 'runtime', 'skills']);
       assert.deepEqual(fs.readdirSync(workspace).sort(), ['a.txt', 'descendant.pid', 'kept.txt']);
     } finally {

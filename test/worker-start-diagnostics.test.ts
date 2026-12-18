@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { getDefaultEnvironment } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { startWindowsWorker } from '../src/utils/managed-process.js';
+import { startWindowsWorker } from '../src/utils/windows-job.js';
 import { killProcessTree } from '../src/utils/process-killer.js';
 
 test('Windows worker startup failures retain process diagnostics without retry or timeout changes', async () => {

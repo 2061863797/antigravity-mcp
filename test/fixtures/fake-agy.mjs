@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import os from 'node:os';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 const args = process.argv.slice(2), prompt = args[args.indexOf('-p') + 1] ?? '';
 if (args.includes('--version')) {
   if (process.env.TEST_VERSION_STARTS) fs.appendFileSync(process.env.TEST_VERSION_STARTS, 'version\n');
@@ -38,12 +38,26 @@ if (input.stderrChunks) for (const part of input.stderrChunks) {
 const send = value => process.stdout.write(JSON.stringify(value) + '\n');
 const conversation = args.includes('--conversation') ? args[args.indexOf('--conversation') + 1] : crypto.randomUUID();
 if (!input.silent) {
+  if (input.useReadonlyFixture) {
+    const guard = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'antigravity-mcp-readonly', 'guard.mjs');
+    const invoke = (stepIdx, name) => spawnSync(process.execPath, [guard], {
+      input: JSON.stringify({ conversationId: conversation, stepIdx, toolCall: { name, id: 'fixture-' + stepIdx } }),
+      encoding: 'utf8', windowsHide: true });
+    const check = invoke(1, 'view_file');
+    if (check.status !== 0 || check.stdout !== '') throw new Error('Expected the real guard script to allow a native read: ' + check.stderr);
+    if (input.simulateGuardDenial) {
+      const refused = invoke(2, 'run_command');
+      if (refused.status !== 0 || JSON.parse(refused.stdout).decision !== 'deny') throw new Error('Expected a denial from the guard');
+    }
+  }
   send({ event: 'init', conversation_id: conversation, init: { permission_mode: args.includes('--dangerously-skip-permissions') ? 'always-proceed' : 'request-review' } });
   const step = { conversation_id: conversation, step_index: 1, step_type: 'tool', tool_name: 'view_file',
     tool_info: { parameters: { AbsolutePath: path.resolve('a.txt') } } };
   send({ event: 'step_update', step_update: { ...step, state: 'ACTIVE' } });
   send({ event: 'step_update', step_update: { ...step, state: 'ACTIVE' } });
   send({ event: 'step_update', step_update: { ...step, state: 'DONE' } });
+  if (input.simulateGuardDenial) send({ event: 'step_update', step_update: { conversation_id: conversation, step_index: 2,
+    step_type: 'tool', tool_name: 'run_command', state: 'DONE', success: false } }); // No terminal command is executed.
   for (const step_update of input.steps ?? []) {
     if (input.stepDelay) await new Promise(resolve => setTimeout(resolve, input.stepDelay));
     send({ event: 'step_update', step_update: { conversation_id: conversation, ...step_update } });

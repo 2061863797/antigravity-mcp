@@ -68,7 +68,7 @@ claude plugin install antigravity-mcp@antigravity-local
 
 > 用 Antigravity MCP 只读检查 C:\Projects\demo 的入口文件，先不要修改。
 
-安装插件不等于授权 agent 运行模型任务；协作 Skill 要求必须由你明确提出后才会调用。
+安装插件不等于授权 agent 运行模型任务；协作 Skill 要求必须由你明确提出后才会调用。曾使用双锁试验版时，先在旧客户端确认任务停止，再更换包；如曾手工添加父端写入钩子，仅停用旧双锁钩子，本版本不需要它们。
 
 默认设置：
 
@@ -78,7 +78,7 @@ claude plugin install antigravity-mcp@antigravity-local
 
 任务返回 `SUCCESS` 只表示 agy 调用成功，agent 仍需检查文件改动和测试结果。
 
-- 审核类任务可让 agent 传 `read_only: true`：MCP 会在 `%USERPROFILE%\.gemini\config\plugins\antigravity-mcp-readonly\` 安装一个 agy 钩子，硬性拒绝写文件和有副作用的命令。它只对 MCP 启动的只读任务生效，你直接使用 agy 时不受影响。
+- 审核类任务可让 agent 传 `read_only: true`：仅使用 AGY 原生的读取和搜索工具。MCP 准备的钩子正常运行时会拒绝所有终端命令和写入。这不是系统级隔离；若观察到不允许的工具未被拦截或审计缺失，任务不能报告只读成功。普通委派和直接使用 AGY 不受影响。
 - **Claude Code 有完成唤醒**：插件自带一个后台钩子，后台任务结束时会唤醒 Claude 去取结果，Claude 不必反复查询。**Codex 没有这个机制**，agent 会按协作 Skill 用同步模式加 `timeout_minutes`，或用 `antigravity_status` 的 `wait_for: "terminal"` 等待结果。
 
 ## 客户端工具超时

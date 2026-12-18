@@ -2,7 +2,6 @@ import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -10,12 +9,12 @@ import { testTempRoot } from './helpers/temp-root.js';
 
 // 覆盖：终态等待、退出码翻译、中断后部分结论、只读守卫、进度摘要、终态去重和工具说明。
 const suite = fs.mkdtempSync(path.join(testTempRoot(), 'antigravity-usability-'));
-const home = path.join(suite, 'home'); fs.mkdirSync(home);
-(os as unknown as { homedir: () => string }).homedir = () => home;
+const home = path.join(suite, 'home'); fs.mkdirSync(path.join(home, 'AppData', 'Local'), { recursive: true });
+process.env.HOME = home; process.env.USERPROFILE = home;
 const { executeAgy } = await import('../src/agy-executor.js');
 const { taskTracker } = await import('../src/utils/task-tracker.js');
 const { describeExitCode, exitFailureMessage } = await import('../src/utils/exit-codes.js');
-const { evaluateToolCall, ensureReadonlyGuard, READONLY_ENV, READONLY_PLUGIN } = await import('../src/utils/readonly-guard.js');
+const { evaluateToolCall, ensureReadonlyGuard, verifyReadonlyGuard, READONLY_ENV, READONLY_PLUGIN, ReadonlyAudit } = await import('../src/utils/readonly-guard.js');
 const { summarizeTask, normalizeResult } = await import('../src/utils/register-tool.js');
 const { createAntigravityServer } = await import('../src/server.js');
 const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
@@ -55,17 +54,13 @@ test('exit codes are translated into plain language with the raw value kept', ()
   assert.match(message, /0x40010004/); assert.match(message, /1073807364/); assert.match(message, /tail text/);
 });
 
-test('read-only guard allows reads and read-only commands and denies writes and side effects', () => {
-  for (const name of ['read_file', 'view_file', 'grep_search', 'list_dir', 'find_by_name', 'update_focus', 'update_steps']) assert.equal(evaluateToolCall(name, {}), null);
-  for (const name of ['write_file', 'edit_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content', 'delete_file', 'call_mcp_tool', 'browser_subagent', 'mystery']) {
-    assert.match(evaluateToolCall(name, {})!, /read_only mode/);
+test('read-only guard supports native reading and search but rejects Shell and writes', () => {
+  for (const name of ['read_file', 'view_file', 'grep_search', 'list_dir', 'find_by_name', 'update_focus', 'update_steps']) {
+    assert.equal(evaluateToolCall(name), null);
   }
-  const command = (line: string) => evaluateToolCall('run_command', { CommandLine: line });
-  for (const line of ['git status', 'git --no-pager log -5 --oneline', 'git -C sub diff HEAD~1', 'rg -n "TODO" src', 'Get-Content a.txt | Select-String foo',
-    'Get-ChildItem -Recurse -Filter *.ts', 'cat a.txt | head -n 5', 'find . -name "*.md"', 'type README.md']) assert.equal(command(line), null, line);
-  for (const line of ['echo hi > a.txt', 'git commit -m x', 'git -c core.pager=evil log', 'git diff --output=x.patch', 'npm test', 'Remove-Item a.txt',
-    'Get-Content a | Set-Content b', 'Get-ChildItem; Remove-Item x', 'cmd /c del a', 'node -e "1"', 'find . -delete', 'rg --pre evil foo', 'sort a -o b',
-    'Get-ChildItem | ForEach-Object { Remove-Item $_ }', 'Invoke-WebRequest x -OutFile y', 'git status && rm -rf x', '']) assert.match(command(line) ?? '', /read_only mode/, line);
+  for (const name of ['run_command', 'write_file', 'edit_file', 'write_to_file', 'replace_file_content', 'delete_file', 'call_mcp_tool', 'mystery']) {
+    assert.match(evaluateToolCall(name)!, /read_only mode/);
+  }
 });
 
 test('installed guard is neutral when inactive and denies writes when active', { skip: process.platform !== 'win32' && 'Windows 包装脚本' }, () => {
@@ -74,7 +69,7 @@ test('installed guard is neutral when inactive and denies writes when active', {
   const hooks = JSON.parse(fs.readFileSync(path.join(dir, 'hooks.json'), 'utf8'));
   const command: string = hooks[READONLY_PLUGIN].PreToolUse[0].hooks[0].command;
   assert(!/["\s]/.test(command), 'agy 会转义坏引号，钩子命令不能带引号或空格：' + command);
-  const before = fs.readFileSync(path.join(dir, 'guard.mjs'), 'utf8'); ensureReadonlyGuard();
+  const before = fs.readFileSync(path.join(dir, 'guard.mjs'), 'utf8'); verifyReadonlyGuard();
   assert.equal(fs.readFileSync(path.join(dir, 'guard.mjs'), 'utf8'), before);
   const invoke = (call: unknown, env: Record<string, string | undefined>) => spawnSync(process.env.ComSpec ?? 'cmd.exe', ['/d', '/c', command], {
     input: JSON.stringify({ toolCall: call }), encoding: 'utf8', windowsHide: true, env: { ...process.env, [READONLY_ENV]: undefined, ...env } });
@@ -90,6 +85,8 @@ test('installed guard is neutral when inactive and denies writes when active', {
   assert.equal(allowed.status, 0); assert.equal(allowed.stdout, '');
   assert.deepEqual(fs.readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line)),
     [{ tool: 'write_file', denied: true }, { tool: 'write_to_file', denied: true }, { tool: 'read_file', denied: false }]);
+  const shell = invoke({ name: 'run_command', args: { CommandLine: 'git status' } }, { [READONLY_ENV]: log });
+  assert.equal(shell.status, 0); assert.equal(JSON.parse(shell.stdout).decision, 'deny');
   const broken = invoke(null, { [READONLY_ENV]: log }); assert.equal(JSON.parse(broken.stdout).decision, 'deny');
 });
 
@@ -100,11 +97,18 @@ test('read_only is ask-only, sets the guard environment, and fails when a write 
   // 假 agy 不调用钩子：有工具调用却没有守卫记录，必须判为守卫未生效，而不是成功。
   const silent = await run(workspace, { capture }, { analysis: true, readOnly: true });
   assert.equal(silent.errorCode, 'READONLY_GUARD_UNAVAILABLE'); assert.equal(silent.readOnly, true);
-  assert.match(JSON.parse(fs.readFileSync(capture, 'utf8')).args.join(' '), /Read-only mode is enforced/);
+  assert.equal(silent.executionStarted, true);
+  assert.doesNotMatch(silent.nextAction!, /任务未启动/);
+  assert.match(JSON.parse(fs.readFileSync(capture, 'utf8')).args.join(' '), /only native reading and search tools/);
   assert(fs.existsSync(path.join(home, '.gemini', 'config', 'plugins', READONLY_PLUGIN, 'hooks.json')));
-  const violated = await run(fixture('readonly-violation'), { steps: [{ step_index: 2, step_type: 'tool', tool_name: 'edit_file', state: 'DONE',
+  const violated = await run(fixture('readonly-violation'), { steps: [{ step_index: 2, step_type: 'tool', tool_name: 'edit_file', state: 'DONE', success: true,
     tool_info: { parameters: { Path: 'x' } } }] }, { analysis: true, readOnly: true });
   assert.equal(violated.errorCode, 'READONLY_VIOLATION'); assert.match(violated.errorMessage!, /edit_file/);
+  const shell = await run(fixture('readonly-shell'), { steps: [{ step_index: 2, step_type: 'tool', tool_name: 'run_command', state: 'DONE',
+    success: true, tool_info: { parameters: { CommandLine: 'git status' } } }] }, { analysis: true, readOnly: true });
+  assert.equal(shell.errorCode, 'READONLY_VIOLATION'); assert.match(shell.errorMessage!, /run_command/);
+  const native = await run(fixture('readonly-native'), { useReadonlyFixture: true }, { analysis: true, readOnly: true });
+  assert.equal(native.status, 'SUCCESS', native.errorMessage ?? '');
   const readOnlyAllowed = await run(fixture('readonly-read-file'), { steps: [{ step_index: 2, step_type: 'tool', tool_name: 'read_file', state: 'DONE',
     tool_info: { parameters: { Path: 'a.txt' } } }] }, { analysis: true });
   assert.equal(readOnlyAllowed.status, 'SUCCESS'); assert.equal(readOnlyAllowed.progress.filesRead, 2);
@@ -113,6 +117,91 @@ test('read_only is ask-only, sets the guard environment, and fails when a write 
   assert.equal(codingPhase.status, 'SUCCESS'); assert.equal(codingPhase.lastActivity?.phase, 'CODING'); assert.equal(codingPhase.lastActivity?.file, 'a.txt');
   const normal = await run(fixture('readonly-off'), {}, { analysis: true });
   assert.equal(normal.status, 'SUCCESS'); assert.equal(normal.readOnly, false);
+});
+
+test('ordinary tasks accept native writes and development commands without a guard audit', async () => {
+  const workspace = fixture('ordinary-tools');
+  const steps = ['npm test', 'git diff', 'git status'].map((CommandLine, index) => ({
+    step_index: index + 2, step_type: 'tool', tool_name: 'run_command', state: 'DONE', success: true,
+    tool_info: { parameters: { CommandLine } },
+  }));
+  const write = { step_index: 5, step_type: 'tool', tool_name: 'write_file', state: 'DONE', success: true,
+    tool_info: { parameters: { Path: 'result.txt' } } };
+  const result = await run(workspace, { steps, writes: { 'result.txt': 'ok' },
+    rawOutput: JSON.stringify({ event: 'step_update', step_update: write }) + '\n' });
+  assert.equal(result.status, 'SUCCESS', result.errorMessage ?? '');
+  assert.deepEqual(result.recentTools.slice(-4).map(item => item.success), [true, true, true, true]);
+  assert.equal(result.progress.commandsRun, 3);
+  assert.equal(fs.readFileSync(path.join(workspace, 'result.txt'), 'utf8'), 'ok');
+});
+
+test('read-only audits do not count commands and reject invalid or missing guard evidence', () => {
+  const log = path.join(suite, 'readonly-audit.log');
+  const audit = new ReadonlyAudit();
+  audit.verify(log); // No tool invoked.
+  audit.observe({ kind: 'tool_end', tool: 'view_file', stepId: '1', success: true });
+  assert.throws(() => audit.verify(log), /READONLY_GUARD_UNAVAILABLE/);
+  fs.writeFileSync(log, JSON.stringify({ tool: 'view_file', denied: false }) + '\n');
+  audit.verify(log);
+  fs.appendFileSync(log, '{"tool":');
+  assert.throws(() => audit.verify(log), /READONLY_GUARD_UNAVAILABLE/);
+  audit.observe({ kind: 'tool_end', tool: 'run_command', stepId: '2', success: false });
+  audit.assertNoWrite();
+  audit.observe({ kind: 'tool_end', tool: 'run_command', stepId: '3', success: true });
+  assert.throws(() => audit.assertNoWrite(), /READONLY_VIOLATION/);
+  audit.observe({ kind: 'tool_end', stepId: '4', success: true });
+  assert.throws(() => audit.verify(log), /could not be identified/);
+});
+
+test('read-only needs a matching PreToolUse denial for a prohibited terminal step', () => {
+  const log = path.join(suite, 'correlated-readonly-audit.log');
+  const conversation = 'synthetic-trajectory';
+  const denied = { tool: 'run_command', denied: true, conversationId: conversation, stepIdx: 2, callId: 'fixture-call' };
+  const step = { tool: 'run_command', toolConversationId: conversation, stepIndex: 2, stepId: conversation + ':2' };
+  const audit = new ReadonlyAudit();
+  const allowed = { tool: 'view_file', denied: false };
+  const save = (...rows: unknown[]) => fs.writeFileSync(log, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+  audit.observe({ ...step, kind: 'tool_start' });
+  save(allowed, denied);
+  assert.throws(() => audit.verify(log), /READONLY_GUARD_UNAVAILABLE/, 'a missing terminal step is not verified');
+  audit.observe({ ...step, kind: 'tool_end', success: false });
+  save(allowed);
+  assert.throws(() => audit.verify(log), /READONLY_GUARD_UNAVAILABLE/, 'ordinary failure is not a guard denial');
+  save(allowed, { ...denied, stepIdx: 3 });
+  assert.throws(() => audit.verify(log), /READONLY_GUARD_UNAVAILABLE/, 'a denial on another step is not authority');
+  save(allowed, denied, { ...denied, callId: 'second-call' });
+  assert.throws(() => audit.verify(log), /READONLY_GUARD_UNAVAILABLE/, 'ambiguous call ID is not authority');
+  save(allowed, denied);
+  audit.verify(log);
+});
+
+test('a documented guard denial plus its matching blocked step preserves an ordinary read-only answer', async () => {
+  const result = await run(fixture('readonly-denial-correlation'), { useReadonlyFixture: true, simulateGuardDenial: true },
+    { analysis: true, readOnly: true });
+  assert.equal(result.status, 'SUCCESS', result.errorMessage ?? '');
+});
+
+test('a missing read-only log does not hide an explicit CLI quota failure', async () => {
+  const result = await run(fixture('readonly-quota'), { error: 'Quota exhausted for Gemini Models' },
+    { analysis: true, readOnly: true });
+  assert.equal(result.errorCode, 'CLI_QUOTA_EXHAUSTED');
+  assert.equal(result.failureStage, 'CLI');
+});
+
+test('read-only checks include the final unterminated NDJSON line', async () => {
+  const step_update = { step_index: 8, step_type: 'tool', tool_name: 'edit_file', state: 'DONE', success: true };
+  const result = await run(fixture('tail-violation'), { omitResult: true, rawOutput: JSON.stringify({ event: 'step_update', step_update }) },
+    { analysis: true, readOnly: true });
+  assert.equal(result.errorCode, 'READONLY_VIOLATION');
+});
+
+test('a delayed command name and arguments count once for the original tool step', async () => {
+  const step = { step_index: 2, step_type: 'tool', state: 'ACTIVE' };
+  const command = { ...step, tool_name: 'run_command', tool_info: { parameters: { CommandLine: 'cat a.txt' } } };
+  const result = await run(fixture('late-name'), { steps: [step, command, { ...command, state: 'DONE' }] });
+  assert.equal(result.status, 'SUCCESS', result.errorMessage ?? '');
+  assert.equal(result.progress.toolCalls, 2);
+  assert.equal(result.progress.commandsRun, 1);
 });
 
 test('wait_for terminal returns once per wait window instead of on every tool call', async () => {
@@ -232,7 +321,10 @@ test('completion wake entry point exits 2 with the message on stderr and 0 on ba
 
 test('the Claude Code manifest declares the asyncRewake hook and Codex manifests do not', () => {
   const read = (file: string) => JSON.parse(fs.readFileSync(fileURLToPath(new URL('../plugin/' + file, import.meta.url)), 'utf8'));
-  const hook = read('claude-plugin.json').hooks.PostToolUse[0];
+  const hooks = read('claude-plugin.json').hooks;
+  assert.deepEqual(Object.keys(hooks), ['PostToolUse']);
+  assert.equal(hooks.PostToolUse.length, 1);
+  const [hook] = hooks.PostToolUse;
   assert(new RegExp('^(?:' + hook.matcher + ')$').test('mcp__plugin_antigravity-mcp_antigravity__antigravity_ask'));
   assert(new RegExp('^(?:' + hook.matcher + ')$').test('mcp__antigravity-mcp__antigravity_code'));
   assert(!new RegExp('^(?:' + hook.matcher + ')$').test('mcp__plugin_antigravity-mcp_antigravity__antigravity_status'));
@@ -240,7 +332,8 @@ test('the Claude Code manifest declares the asyncRewake hook and Codex manifests
   assert.equal(handler.asyncRewake, true); assert.equal(handler.command, 'node');
   assert.deepEqual(handler.args, ['${CLAUDE_PLUGIN_ROOT}/runtime/dist/hook-wait.js', '--timeout', '60']);
   assert(handler.timeout > 3600, 'Claude Code 的钩子超时必须长于内部 60 分钟等待，否则唤醒会丢');
-  assert(!('hooks' in read('plugin.json')) && !('hooks' in read('mcp.json')));
+  const codex = read('plugin.json');
+  assert(!('hooks' in codex) && !('hooks' in codex.extensions['com.openai']) && !('hooks' in read('mcp.json')));
 });
 
 test('tool descriptions tell an agent without context to wait synchronously with a timeout', async () => {

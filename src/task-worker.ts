@@ -2,8 +2,8 @@ import fs from 'node:fs';
 import { z } from 'zod';
 import { taskTracker } from './utils/task-tracker.js';
 import { readTask, saveTask, taskFile, readCancellation, removeTaskInput } from './utils/task-store.js';
-import { normalizeResult } from './utils/register-tool.js';
-import { releaseWorkspaceLease } from './utils/workspace-lease.js';
+import { normalizeResult } from './utils/task-result.js';
+import { leaseHandedToWorker, releaseWorkspaceLease } from './utils/workspace-lease.js';
 import type { AgyExecuteOptions } from './agy-executor.js';
 
 const id = process.argv[2];
@@ -19,7 +19,7 @@ async function main(): Promise<void> {
       await new Promise(resolve => setTimeout(resolve, 10)); record = readTask(id);
     }
     if (!record || record.workerPid !== process.pid || record.token !== input.token || !record.lease) throw new Error('WORKER_BINDING_INVALID');
-    while (JSON.parse(fs.readFileSync(record.lease.file, 'utf8')).ownerPid !== process.pid && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 10));
+    while (!leaseHandedToWorker(id, record.lease) && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 10));
     fs.unlinkSync(taskFile(id, 'launch'));
     let lastRequest: string | undefined;
     timer = setInterval(() => {

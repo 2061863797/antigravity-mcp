@@ -2,7 +2,7 @@
 import { pathToFileURL } from 'node:url';
 import { taskTracker } from './utils/task-tracker.js';
 import { isCollected } from './utils/task-store.js';
-import type { TaskResult } from './utils/register-tool.js';
+import type { TaskResult } from './utils/task-result.js';
 
 // Claude Code 完成唤醒钩子：PostToolUse 以 asyncRewake 在后台运行。
 // 工具返回仍在运行的任务时，等到任务结束，以退出码 2 把一句提示交给 Claude；

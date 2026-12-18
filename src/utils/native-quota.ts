@@ -1,6 +1,6 @@
 import { CliEventParser } from './cli-events.js';
 import { runManagedProcess } from './managed-process.js';
-import { QuotaResultSchema, quotaFailure, type QuotaResult } from './register-tool.js';
+import { QuotaResultSchema, quotaFailure, type QuotaResult } from './task-result.js';
 import { ensureAgyVersion, AgyVersionError } from './agy-version.js';
 
 export function quotaSnapshot(data: Record<string, unknown>): QuotaResult {

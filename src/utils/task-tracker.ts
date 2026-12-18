@@ -1,6 +1,6 @@
-import { addFailureDetails, normalizeResult, type TaskResult } from './register-tool.js';
+import { addFailureDetails, failureCode, normalizeResult, type TaskResult } from './task-result.js';
 import { killProcessTree, findPidsByEnvTokenSync } from './process-killer.js';
-import { releaseWorkspaceLease } from './workspace-lease.js';
+import { recoverWorkspaceLease, releaseWorkspaceLease } from './workspace-lease.js';
 import { logger } from './logger.js';
 import crypto from 'node:crypto';
 import { saveTask, readTask, taskStamp, pruneTasks, requestCancellation, removeTaskInput, partialFile, readPartialTail, type StoredTask } from './task-store.js';
@@ -59,13 +59,15 @@ export class TaskTracker {
         if (stamp === undefined) this.stamps.delete(id); else this.stamps.set(id, stamp);
       }
       if (task.result.status === 'RUNNING' && identityState(task.ownerPid, task.ownerCreatedAt, task.heartbeatAt) === 'EXITED') {
-        const pending = task.childPids.some(pid => identityState(pid, task!.childCreatedAt?.[pid]) !== 'EXITED') || this.hasEscapedProcesses(task);
+        const pending = task.childPids.some(pid => identityState(pid, task!.childCreatedAt?.[pid]) !== 'EXITED') || this.hasEscapedProcesses(task)
+          || !recoverWorkspaceLease(id, task.lease);
         const code = pending ? 'PROCESS_TERMINATION_UNCONFIRMED' : 'WORKER_INTERRUPTED';
         if (task.result.executionStatus !== code) {
           task.result = addFailureDetails({ ...task.result, status: pending ? 'RUNNING' : 'ERROR', executionStatus: code, errorCode: code,
             failureStage: this.failureStage(task.result.currentPhase) ?? 'CLI',
             revision: task.result.revision + 1, progressRevision: task.result.progressRevision + 1, managedProcess: pending ? 'UNKNOWN' : 'EXITED', currentPhase: pending ? 'STOPPING' : 'IDLE',
-            errorMessage: '任务执行进程已退出；已有文件、会话和结果片段保留。', nextAction: null,
+            errorMessage: pending ? '未能确认任务的所有执行进程已停止，工作区占用保留；Windows 任务须有对应 Job 的有效退出凭据。'
+              : '任务执行进程已退出；已有文件、会话和结果片段保留。', nextAction: null,
             ...(pending ? {} : partialOutput(id, task.result)),
             lastActivity: task.result.lastActivity ?? this.activity(task.result), activeTool: null, activeFile: null, recentCommand: null });
           this.persist(task, true);
@@ -244,7 +246,15 @@ export class TaskTracker {
       if (stopped.some(result => !result.verifiedTerminated) || this.hasEscapedProcesses(task)) {
         this.update(task, { currentPhase: 'STOPPING', executionStatus: 'PROCESS_TERMINATION_UNCONFIRMED', errorCode: 'PROCESS_TERMINATION_UNCONFIRMED' }); return;
       }
-      task.childPids = []; releaseWorkspaceLease(id);
+      try { releaseWorkspaceLease(id); }
+      catch (error) {
+        const code = failureCode(error);
+        if (!['PROCESS_TERMINATION_UNCONFIRMED', 'LEASE_COORDINATION_BUSY', 'WORKSPACE_LEASE_GENERATION_CHANGED'].includes(code)) throw error;
+        this.update(task, { currentPhase: 'STOPPING', executionStatus: code,
+          errorCode: code, errorMessage: error instanceof Error ? error.message : String(error) });
+        return;
+      }
+      task.childPids = [];
       const timedOut = task.abortController?.signal.reason === 'TIMEOUT';
       this.finish(task, { status: timedOut ? 'TIMEOUT' : 'CANCELLED', executionStatus: timedOut ? 'TIMEOUT' : 'CANCELLED',
         errorCode: timedOut ? 'TIMEOUT' : 'CANCELLED', response: task.result.response || 'Task stopped. File changes were retained.' });
@@ -258,6 +268,5 @@ export class TaskTracker {
       try { await this.cancel(task.result.taskId!, 'CANCELLED'); } catch (error) { logger.error('Task shutdown failed:', error); }
     }
   }
-  public hasActiveTasks(): boolean { return [...this.tasks.values()].some(task => task.result.status === 'RUNNING'); }
 }
 export const taskTracker = new TaskTracker();

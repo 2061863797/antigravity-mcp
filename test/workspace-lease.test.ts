@@ -1,0 +1,242 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { testTempRoot } from './helpers/temp-root.js';
+import { acquireWorkspaceLease, adoptWorkspaceLease, handoffWorkspaceLease, releaseWorkspaceLease, updateLeaseChild, workspaceLeaseReference, workspaceWindowsJob } from '../src/utils/workspace-lease.js';
+import { requireSelfIdentity } from '../src/utils/process-identity.js';
+import { TaskTracker } from '../src/utils/task-tracker.js';
+import { executeAgy } from '../src/agy-executor.js';
+
+const temp = fs.realpathSync.native(testTempRoot()), root = fs.mkdtempSync(path.join(temp, 'agy-lease-'));
+const state = path.join(root, 'state');
+process.env.ANTIGRAVITY_MCP_STATE_HOME = state;
+const cli = fileURLToPath(new URL('./fixtures/fake-agy.mjs', import.meta.url));
+const workspace = () => fs.mkdtempSync(path.join(root, 'project-'));
+
+test.after(() => {
+  assert.equal(path.dirname(fs.realpathSync.native(root)), temp);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('an interrupted initial write cannot leave a partial guard or lease blocking the next task', () => {
+  const source = new URL('../src/utils/workspace-lease.ts', import.meta.url).href;
+  for (const stage of ['guard', 'lease']) {
+    const directory = workspace(), stateHome = workspace();
+    const child = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+      import fs from 'node:fs';
+      import { acquireWorkspaceLease } from ${JSON.stringify(source)};
+      const write = fs.writeFileSync;
+      fs.writeFileSync = (file, data, ...args) => {
+        if (typeof data === 'string' && data.includes('"ownerPid"') && data.includes('"children"') === ${stage === 'lease'}) {
+          write(file, '{', ...args);
+          process.exit(73);
+        }
+        return write(file, data, ...args);
+      };
+      acquireWorkspaceLease('interrupted', process.argv[1]);
+    `, directory], { env: { ...process.env, ANTIGRAVITY_MCP_STATE_HOME: stateHome }, windowsHide: true, encoding: 'utf8', timeout: 15000 });
+    assert.equal(child.status, 73, child.stderr);
+    process.env.ANTIGRAVITY_MCP_STATE_HOME = stateHome;
+    try {
+      // 第一次争用可能只回收已退出的占用者。
+      assert(acquireWorkspaceLease('successor', directory) || acquireWorkspaceLease('successor', directory), stage);
+    } finally { releaseWorkspaceLease('successor'); process.env.ANTIGRAVITY_MCP_STATE_HOME = state; }
+  }
+});
+
+test('a late guard recovery cannot remove the next live owner', t => {
+  const leases = path.join(state, '.gemini', 'antigravity-mcp-leases'), guard = path.join(leases, 'guard');
+  const exited = 2147483647, current = JSON.stringify({ ownerPid: process.pid });
+  fs.mkdirSync(leases, { recursive: true });
+  fs.writeFileSync(guard, JSON.stringify({ ownerPid: exited }), { flag: 'wx' });
+  const kill = process.kill;
+  t.mock.method(process, 'kill', (pid: number, signal?: number | NodeJS.Signals) => {
+    // 模拟另一观察者已完成回收，新任务在旧观察者查询 PID 期间占用了同一个名字。
+    if (pid === exited && signal === 0) {
+      fs.unlinkSync(guard);
+      fs.writeFileSync(guard, current, { flag: 'wx' });
+    }
+    return kill(pid, signal);
+  });
+  try {
+    assert.throws(() => acquireWorkspaceLease('late', workspace()), /LEASE_COORDINATION_BUSY/);
+    assert.equal(fs.readFileSync(guard, 'utf8'), current);
+  } finally { fs.rmSync(guard, { force: true }); }
+});
+
+test('an interrupted guard recovery can itself be reclaimed after the owner exits', () => {
+  const leases = path.join(state, '.gemini', 'antigravity-mcp-leases'), guard = path.join(leases, 'guard');
+  const directory = workspace();
+  fs.mkdirSync(leases, { recursive: true });
+  for (const file of [guard, guard + '.recovery']) fs.writeFileSync(file, '2147483647', { flag: 'wx' });
+  try {
+    assert.equal(acquireWorkspaceLease('reclaim', directory), true);
+    assert.equal(fs.existsSync(guard + '.recovery'), false);
+    assert.equal(fs.existsSync(guard), false);
+  } finally { releaseWorkspaceLease('reclaim'); }
+});
+
+test('a damaged existing guard is diagnosed and retained without starting the task', async () => {
+  const leases = path.join(state, '.gemini', 'antigravity-mcp-leases'), guard = path.join(leases, 'guard');
+  fs.mkdirSync(leases, { recursive: true });
+  fs.writeFileSync(guard, '', { flag: 'wx' });
+  try {
+    const result = await executeAgy({ prompt: 'FIXTURE:{}', workspaceDir: workspace(), cliPath: process.execPath, cliArgsPrefix: [cli] });
+    assert.equal(result.errorCode, 'LEASE_RECORD_INVALID');
+    assert.equal(result.executionStarted, false);
+    assert(result.errorMessage?.includes(guard)); assert.match(result.nextAction ?? '', /租约/);
+    assert.equal(fs.readFileSync(guard, 'utf8'), '');
+  } finally { fs.unlinkSync(guard); }
+});
+
+test('legacy metadata does not invalidate an active workspace lease or block recovery after exit', () => {
+  const directory = workspace(), token = crypto.randomUUID();
+  const leases = path.join(state, '.gemini', 'antigravity-mcp-leases');
+  fs.mkdirSync(leases, { recursive: true });
+  const file = path.join(leases, token + '.json');
+  const workspaceKey = process.platform === 'win32' ? directory.toLowerCase() : directory;
+  const lease = { taskId: 'legacy', token, workspace: workspaceKey, children: [], legacyFlag: true };
+  fs.writeFileSync(file, JSON.stringify({ ...lease, ownerPid: process.pid }), { flag: 'wx' });
+  try {
+    assert.equal(acquireWorkspaceLease('new', directory), false);
+    fs.writeFileSync(file, JSON.stringify({ ...lease, ownerPid: 2147483647 }));
+    if (process.platform === 'win32') {
+      assert.throws(() => acquireWorkspaceLease('new', directory), /PROCESS_TERMINATION_UNCONFIRMED/);
+      assert(fs.existsSync(file));
+      // The compatibility reader accepts the exact token format a prior dual-lock witness wrote.
+      fs.writeFileSync(file, JSON.stringify({ ...lease, ownerPid: 2147483647, fileLockJob: true }));
+      fs.writeFileSync(file + '.job-stopped', token);
+    }
+    assert.equal(acquireWorkspaceLease('new', directory), true);
+    assert(!fs.existsSync(file));
+    if (process.platform === 'win32') assert.equal(fs.readFileSync(file + '.job-stopped', 'utf8'), token);
+  } finally { releaseWorkspaceLease('new'); }
+});
+
+test('a malformed lease cannot be reclaimed as if its child list were empty', () => {
+  const directory = workspace(), token = crypto.randomUUID(), id = 'incomplete_' + token;
+  const leases = path.join(state, '.gemini', 'antigravity-mcp-leases');
+  fs.mkdirSync(leases, { recursive: true });
+  const file = path.join(leases, token + '.json');
+  const workspaceKey = process.platform === 'win32' ? directory.toLowerCase() : directory;
+  fs.writeFileSync(file, JSON.stringify({ taskId: id, token, ownerPid: 2147483647, workspace: workspaceKey, children: 'invalid' }));
+  try {
+    assert.throws(() => acquireWorkspaceLease(id + '_next', directory), /LEASE_RECORD_INVALID/);
+    assert(fs.existsSync(file));
+  } finally { releaseWorkspaceLease(id + '_next'); fs.rmSync(file, { force: true }); }
+});
+
+
+test('Windows cancellation retry keeps a may-have-started lease until the exact Job receipt', {
+  skip: process.platform !== 'win32'
+}, async () => {
+  const directory = workspace(), id = 'armed-' + crypto.randomUUID(), tracker = new TaskTracker();
+  assert(acquireWorkspaceLease(id, directory));
+  const task = tracker.create({ taskId: id, workspaceDir: directory }); task.lease = workspaceLeaseReference(id);
+  const proof = workspaceWindowsJob(id)!;
+  assert.equal(JSON.parse(fs.readFileSync(task.lease.file, 'utf8')).windowsJob, 'unstarted');
+  try {
+    proof.beforeLaunch();
+    assert.equal(JSON.parse(fs.readFileSync(task.lease.file, 'utf8')).windowsJob, 'may-have-started');
+    assert.deepEqual(task.childPids, []);
+    assert.equal((await tracker.cancel(id))!.result.errorCode, 'PROCESS_TERMINATION_UNCONFIRMED');
+    assert.equal((await tracker.cancel(id))!.result.status, 'RUNNING');
+    fs.writeFileSync(proof.file, crypto.randomUUID());
+    assert.equal((await tracker.cancel(id))!.result.errorCode, 'PROCESS_TERMINATION_UNCONFIRMED');
+    assert(fs.existsSync(task.lease.file));
+  } finally {
+    // Positive Job termination is provided by the Windows integration fixtures; here the receipt is synthetic.
+    fs.writeFileSync(proof.file, proof.token);
+    assert.equal((await tracker.cancel(id))!.result.status, 'CANCELLED');
+  }
+  assert(!fs.existsSync(task.lease.file));
+  assert(!fs.existsSync(path.dirname(proof.file)), 'retired receipt namespace cannot be reused by a late writer');
+  assert(acquireWorkspaceLease('after-' + id, directory));
+  releaseWorkspaceLease('after-' + id);
+});
+
+test('legitimate handoff, child changes and Windows preparation each publish a new lease generation', () => {
+  const directory = workspace(), id = 'generations-' + crypto.randomUUID();
+  assert.equal(acquireWorkspaceLease(id, directory), true);
+  const reference = workspaceLeaseReference(id);
+  const load = () => JSON.parse(fs.readFileSync(reference.file, 'utf8')) as {
+    generation: string; children: number[]; windowsJob?: string;
+  };
+  const original = load();
+  try {
+    handoffWorkspaceLease(id, process.pid, requireSelfIdentity());
+    const handed = load(); assert.notEqual(handed.generation, original.generation);
+    adoptWorkspaceLease(id, directory, reference);
+    updateLeaseChild(id, process.pid, true, requireSelfIdentity());
+    const withChild = load(); assert.notEqual(withChild.generation, handed.generation);
+    assert.deepEqual(withChild.children, [process.pid]);
+    updateLeaseChild(id, process.pid, false);
+    const withoutChild = load(); assert.notEqual(withoutChild.generation, withChild.generation);
+    assert.deepEqual(withoutChild.children, []);
+    const proof = workspaceWindowsJob(id);
+    if (proof) {
+      proof.beforeLaunch();
+      const prepared = load(); assert.notEqual(prepared.generation, withoutChild.generation);
+      assert.equal(prepared.windowsJob, 'may-have-started');
+      fs.writeFileSync(proof.file, proof.token); // Simulated platform receipt; no external process was launched.
+    }
+  } finally { releaseWorkspaceLease(id); }
+  assert(!fs.existsSync(reference.file));
+});
+
+test('lease updates and release respect occupied coordination and do not consume their pending changes', () => {
+  const directory = workspace(), id = 'coordination-' + crypto.randomUUID();
+  assert(acquireWorkspaceLease(id, directory));
+  const reference = workspaceLeaseReference(id), initial = fs.readFileSync(reference.file, 'utf8');
+  const guard = path.join(path.dirname(reference.file), 'guard');
+  fs.writeFileSync(guard, JSON.stringify({ ownerPid: process.pid, ownerCreatedAt: requireSelfIdentity(), token: crypto.randomUUID() }), { flag: 'wx' });
+  try {
+    assert.throws(() => updateLeaseChild(id, process.pid, true), /LEASE_COORDINATION_BUSY/);
+    assert.throws(() => releaseWorkspaceLease(id), /LEASE_COORDINATION_BUSY/);
+    assert.equal(fs.readFileSync(reference.file, 'utf8'), initial);
+  } finally {
+    fs.unlinkSync(guard);
+    updateLeaseChild(id, process.pid, true); updateLeaseChild(id, process.pid, false); releaseWorkspaceLease(id);
+  }
+  assert(!fs.existsSync(reference.file));
+});
+
+test('operations using an old local view must not overwrite or delete a newer lease generation', () => {
+  const directory = workspace(), id = 'verify-generation-' + crypto.randomUUID();
+  assert(acquireWorkspaceLease(id, directory));
+  const reference = workspaceLeaseReference(id), previous = fs.readFileSync(reference.file, 'utf8');
+  // This fixture simulates another observer's later persisted view. It does not start any process.
+  const current = JSON.stringify({ ...JSON.parse(previous), generation: crypto.randomUUID() });
+  try {
+    fs.writeFileSync(reference.file, current);
+    assert.throws(() => updateLeaseChild(id, process.pid, true), /WORKSPACE_LEASE_GENERATION_CHANGED/);
+    assert.throws(() => releaseWorkspaceLease(id), /WORKSPACE_LEASE_GENERATION_CHANGED/);
+    assert.equal(fs.readFileSync(reference.file, 'utf8'), current);
+  } finally {
+    fs.writeFileSync(reference.file, previous);
+    releaseWorkspaceLease(id);
+  }
+});
+
+test('ordinary submission reports unavailable hard links before any model starts', async t => {
+  t.mock.method(fs, 'linkSync', () => { throw Object.assign(new Error('link not available'), { code: 'EPERM' }); });
+  const isolatedState = workspace(), directory = workspace(), starts = path.join(isolatedState, 'starts.log');
+  const before = process.env.TEST_MODEL_STARTS;
+  process.env.ANTIGRAVITY_MCP_STATE_HOME = isolatedState;
+  process.env.TEST_MODEL_STARTS = starts;
+  try {
+    const result = await executeAgy({ prompt: 'FIXTURE:{}', workspaceDir: directory, cliPath: process.execPath, cliArgsPrefix: [cli] });
+    assert.equal(result.errorCode, 'STATE_HARDLINK_UNAVAILABLE');
+    assert.equal(result.executionStarted, false);
+    assert.match(result.nextAction ?? '', /--doctor/);
+    assert(!fs.existsSync(starts));
+    assert.deepEqual(fs.readdirSync(path.join(isolatedState, '.gemini', 'antigravity-mcp-leases')), []);
+  } finally {
+    process.env.ANTIGRAVITY_MCP_STATE_HOME = state;
+    if (before === undefined) delete process.env.TEST_MODEL_STARTS; else process.env.TEST_MODEL_STARTS = before;
+  }
+});
