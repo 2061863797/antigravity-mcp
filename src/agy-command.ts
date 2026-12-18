@@ -1,15 +1,16 @@
 import path from 'node:path';
 import { z } from 'zod';
+import * as fields from './utils/input-fields.js';
 import { configManager } from './utils/config-manager.js';
 import { canonicalPath, resolveWorkspaceDir, validateWorkspaceSafety, getAgyExecutablePath } from './utils/paths.js';
 import { sessionManager } from './utils/session-manager.js';
 import { formatCommandLine } from './utils/windows-job.js';
 
 const InputSchema = z.object({
-  prompt: z.string().trim().min(1).max(24000), context: z.string().max(20000).optional(), workspaceDir: z.string().min(1).max(32767).refine(path.isAbsolute),
-  model: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/).optional(), effort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).optional(),
+  prompt: fields.prompt, context: fields.context, workspaceDir: z.string().min(1).max(32767).refine(path.isAbsolute),
+  model: fields.model, effort: fields.effort.optional(),
   analysis: z.boolean().optional(), autoApprove: z.boolean().optional(), readOnly: z.boolean().optional(),
-  mode: z.enum(['plan', 'accept-edits']).optional(), conversationId: z.string().min(1).max(256).optional(), asyncMode: z.boolean().optional(),
+  mode: fields.cliMode, conversationId: fields.conversationId.optional(), asyncMode: z.boolean().optional(),
   debugLog: z.boolean().optional(),
   requestWaitTimeoutMs: z.number().positive().max(86400000).optional(), executionTimeoutMs: z.number().positive().max(86400000).optional(),
   cliPath: z.string().optional(), cliArgsPrefix: z.array(z.string()).optional(),

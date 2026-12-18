@@ -22,7 +22,13 @@ export function localWorkspaceStateDirectory(directory: string): string {
   }
   return resolved;
 }
+// 仅收尾失败时保存已验证的执行结论。正文和用量仍只在 result 中存一份。
+const OutcomeSchema = z.object({ status: z.enum(['SUCCESS', 'ERROR', 'TIMEOUT', 'CANCELLED']),
+  executionStatus: z.string(), errorCode: z.string().nullable(), errorMessage: z.string().optional(),
+  failureStage: ResultSchema.shape.failureStage.optional() }).strict();
+export type TaskOutcome = z.infer<typeof OutcomeSchema>;
 const RecordSchema = z.object({ version: z.literal(1), result: ResultSchema, startedAt: z.number().nonnegative(),
+  pendingOutcome: OutcomeSchema.optional(),
   childPids: z.array(z.number().int().positive()), ownerPid: z.number().int().positive(), workerPid: z.number().int().positive().nullable(),
   ownerCreatedAt: z.string().regex(/^[0-9]{1,30}$/).optional(), workerCreatedAt: z.string().regex(/^[0-9]{1,30}$/).optional(),
   childCreatedAt: z.record(z.string().regex(/^[1-9][0-9]{0,9}$/), z.string().regex(/^[0-9]{1,30}$/)).optional(),
@@ -37,6 +43,12 @@ function taskPath(id: string, suffix: string): string {
 export const taskFile = (id: string, kind: 'task' | 'launch' | 'cancel' = 'task') => taskPath(id, kind + '.json');
 export const partialFile = (id: string) => taskPath(id, 'partial.md');
 export const guardLogFile = (id: string) => taskPath(id, 'readonly.log');
+export function removeTemporaryOutput(id: string): void {
+  for (const file of [partialFile(id), guardLogFile(id)]) {
+    try { fs.rmSync(file, { force: true }); }
+    catch (error) { logger.warn('Temporary task file cleanup failed:', error); }
+  }
+}
 export const collectedFile = (id: string) => taskPath(id, 'collected');
 // 已返回过终态结果的任务跳过 Claude Code 重复唤醒。
 export function markCollected(id: string): void {
@@ -127,15 +139,16 @@ export function pruneTasks(): void {
   if (!fs.existsSync(root())) return;
   const filenames = fs.readdirSync(root()).filter(name => name.endsWith('.task.json'));
   if (filenames.length <= 100) return; // There cannot be over 100 completed tasks in this snapshot.
-  const completed: StoredTask[] = [];
+  const completed: { id: string; finished: number }[] = [];
   for (const file of filenames) {
-    try { const record = readTask(file.slice(0, -10)); if (record && record.result.status !== 'RUNNING') completed.push(record); }
+    try {
+      const id = file.slice(0, -10), record = readTask(id);
+      if (record && record.result.status !== 'RUNNING') completed.push({ id, finished: Date.parse(record.result.lastObservedAt ?? '') || record.startedAt });
+    }
     catch { /* 损坏记录保留，不能当作普通缓存删除。 */ }
   }
-  const finished = (task: StoredTask) => Date.parse(task.result.lastObservedAt ?? '') || task.startedAt;
-  completed.sort((left, right) => finished(right) - finished(left));
-  for (const record of completed.slice(100)) {
-    const id = record.result.taskId!;
+  completed.sort((left, right) => right.finished - left.finished);
+  for (const { id } of completed.slice(100)) {
     for (const file of [taskFile(id), partialFile(id), guardLogFile(id), collectedFile(id)]) {
       try { fs.unlinkSync(file); }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }

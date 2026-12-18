@@ -13,7 +13,7 @@ const trackingFailure = (error: unknown) => 'PROCESS_TRACKING_FAILED: ' + (error
 
 export async function runManagedProcess(executable: string, args: string[], options: {
   cwd?: string; signal?: AbortSignal; timeoutMs?: number; jobToken?: string;
-  windowsJob?: WindowsJobReceipt & { beforeLaunch: () => void };
+  windowsJob?: WindowsJobReceipt & { beforeLaunch: () => () => void };
   onSpawn?: (pid: number, createdAt?: string) => void; onExit?: (pid: number) => void; onOutput?: () => void;
   onStdoutChunk?: (chunk: Buffer) => void; streamingOutput?: boolean; env?: Record<string, string>;
 } = {}): Promise<ProcessResult> {
@@ -22,6 +22,7 @@ export async function runManagedProcess(executable: string, args: string[], opti
   const jobToken = process.platform === 'win32' ? undefined : options.jobToken ?? crypto.randomUUID();
   if (jobToken) env.AGY_MCP_JOB_TOKEN = jobToken;
   const proof = process.platform === 'win32' ? options.windowsJob : undefined;
+  let undoLaunch: (() => void) | undefined;
   let windows: ReturnType<typeof prepareWindowsLaunch> | undefined, observerPid: number | undefined;
   if (process.platform === 'win32') {
     try {
@@ -32,13 +33,23 @@ export async function runManagedProcess(executable: string, args: string[], opti
     if (options.signal?.aborted) return { stdout: '', stderr: '', exitCode: null, error: 'CANCELLED', stopped: true };
     // Persist the possibility of execution BEFORE starting the launcher; a crash after spawn
     // but before recording its PID cannot leave a claim that nothing ever ran.
-    try { proof?.beforeLaunch(); }
+    try { undoLaunch = proof?.beforeLaunch(); }
     catch (error) { return { stdout: '', stderr: '', exitCode: null, error: 'LEASE_START_FAILED: ' + String(error), stopped: true }; }
   }
   return new Promise(resolve => {
-    const child = spawn(windows?.executable ?? executable, windows?.args ?? args, {
-      cwd, env: windows?.env ?? env, windowsHide: true, detached: !windows, stdio: 'pipe'
-    });
+    function notCreated(error: unknown): ProcessResult {
+      try { undoLaunch?.(); }
+      catch (failure) {
+        return { stdout: '', stderr: String(failure), exitCode: null, error: 'PROCESS_TERMINATION_UNCONFIRMED', stopped: false };
+      }
+      return { stdout: '', stderr: '', exitCode: null, error: 'SPAWN_FAILED: ' + String(error), stopped: true };
+    }
+    let child;
+    try {
+      child = spawn(windows?.executable ?? executable, windows?.args ?? args, {
+        cwd, env: windows?.env ?? env, windowsHide: true, detached: !windows, stdio: 'pipe'
+      });
+    } catch (error) { resolve(notCreated(error)); return; }
     const spawnedAt = Date.now();
     if (proof) child.once('exit', () => {
       if (!hasWindowsJobReceipt(proof)) {
@@ -106,9 +117,18 @@ export async function runManagedProcess(executable: string, args: string[], opti
 
     child.stdout.on('data', c => append('stdout', c));
     child.stderr.on('data', c => append('stderr', c));
-    child.on('error', e => { error = `SPAWN_FAILED: ${e.message}`; if (!proof) finish(null, true); });
+    child.on('error', e => {
+      if (settled) return;
+      // 仅在创建明确报错且从未获得 PID 时撤销登记，不能因缺少 PID 忽略输出或关闭事件。
+      if (child.pid === undefined) {
+        const failure = notCreated(e);
+        error = failure.error; stderr = failure.stderr;
+        finish(null, failure.stopped);
+      } else error = `SPAWN_FAILED: ${e.message}`;
+    });
 
     child.on('close', async code => {
+      if (settled) return;
       let verified = stopping ? await stopping : error !== 'PROCESS_TERMINATION_UNCONFIRMED';
       if (proof) {
         const until = Date.now() + 4000;

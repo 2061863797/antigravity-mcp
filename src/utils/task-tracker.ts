@@ -3,7 +3,8 @@ import { killProcessTree, findPidsByEnvTokenSync } from './process-killer.js';
 import { recoverWorkspaceLease, releaseWorkspaceLease } from './workspace-lease.js';
 import { logger } from './logger.js';
 import crypto from 'node:crypto';
-import { saveTask, readTask, taskStamp, pruneTasks, requestCancellation, removeTaskInput, partialFile, readPartialTail, type StoredTask } from './task-store.js';
+import { saveTask, readTask, taskStamp, pruneTasks, requestCancellation, removeTaskInput, removeTemporaryOutput,
+  partialFile, readPartialTail, type StoredTask, type TaskOutcome } from './task-store.js';
 import { identityState, requireSelfIdentity } from './process-identity.js';
 
 // 失败且没有正式回答（response 为空或只是错误信息）时，附上运行中保存的部分结论；成功或已有回答时不重复返回。
@@ -29,14 +30,16 @@ export class TaskTracker {
   private listeners = new Map<string, Set<(current: TaskRecord | undefined) => void>>();
   private watchers = new Map<string, ReturnType<typeof setInterval>>();
   private stamps = new Map<string, string>();
-  public create(data: Partial<TaskResult> & { taskId: string; workspaceDir: string }, posixJobToken?: string): TaskRecord {
+  public create(data: Partial<TaskResult> & { taskId: string; workspaceDir: string },
+    { posixJobToken, lease = null, executionTimeoutMs }: Partial<Pick<StoredTask, 'lease' | 'posixJobToken'>> & { executionTimeoutMs?: number } = {}): TaskRecord {
     if (this.get(data.taskId)) throw new Error('TASK_ALREADY_EXISTS');
     const startedAt = Date.now();
     const task: TaskRecord = { result: normalizeResult({ ...data, status: 'RUNNING', executionStatus: 'RUNNING', currentPhase: 'PREPARING',
+      deadlineAt: executionTimeoutMs === undefined ? data.deadlineAt ?? null : new Date(startedAt + executionTimeoutMs).toISOString(),
       startedAt: new Date(startedAt).toISOString(), lastObservedAt: new Date(startedAt).toISOString() }),
       version: 1, startedAt, childPids: [], ownerPid: process.pid, workerPid: null,
       ownerCreatedAt: requireSelfIdentity(), childCreatedAt: {},
-      token: crypto.randomUUID(), posixJobToken, ready: false, heartbeatAt: startedAt, lease: null, abortController: new AbortController() };
+      token: crypto.randomUUID(), posixJobToken, ready: false, heartbeatAt: startedAt, lease, abortController: new AbortController() };
     this.persist(task, true); this.tasks.set(data.taskId, task); this.prune();
     return task;
   }
@@ -55,29 +58,34 @@ export class TaskTracker {
           if (task) this.notify(id, undefined);
           return undefined;
         }
-        if (task) Object.assign(task, stored); else { task = { ...stored, remote: true }; this.tasks.set(id, task); }
+        if (task) Object.assign(task, stored, { pendingOutcome: stored.pendingOutcome });
+        else { task = { ...stored, remote: true }; this.tasks.set(id, task); }
         if (stamp === undefined) this.stamps.delete(id); else this.stamps.set(id, stamp);
       }
       if (task.result.status === 'RUNNING' && identityState(task.ownerPid, task.ownerCreatedAt, task.heartbeatAt) === 'EXITED') {
-        const pending = task.childPids.some(pid => identityState(pid, task!.childCreatedAt?.[pid]) !== 'EXITED') || this.hasEscapedProcesses(task)
-          || !recoverWorkspaceLease(id, task.lease);
-        const code = pending ? 'PROCESS_TERMINATION_UNCONFIRMED' : 'WORKER_INTERRUPTED';
-        if (task.result.executionStatus !== code) {
-          task.result = addFailureDetails({ ...task.result, status: pending ? 'RUNNING' : 'ERROR', executionStatus: code, errorCode: code,
-            failureStage: this.failureStage(task.result.currentPhase) ?? 'CLI',
-            revision: task.result.revision + 1, progressRevision: task.result.progressRevision + 1, managedProcess: pending ? 'UNKNOWN' : 'EXITED', currentPhase: pending ? 'STOPPING' : 'IDLE',
-            errorMessage: pending ? '未能确认任务的所有执行进程已停止，工作区占用保留；Windows 任务须有对应 Job 的有效退出凭据。'
-              : '任务执行进程已退出；已有文件、会话和结果片段保留。', nextAction: null,
-            ...(pending ? {} : partialOutput(id, task.result)),
-            lastActivity: task.result.lastActivity ?? this.activity(task.result), activeTool: null, activeFile: null, recentCommand: null });
-          this.persist(task, true);
-          if (!pending) removeTaskInput(id);
-        }
+        this.recoverInterrupted(task);
       }
       if (revision !== undefined && revision !== task.result.revision) this.notify(id, task);
       if (task.result.status !== 'RUNNING') this.prune();
     }
     return task;
+  }
+  private recoverInterrupted(task: TaskRecord): void {
+    const id = task.result.taskId!;
+    const blocked = task.childPids.some(pid => identityState(pid, task.childCreatedAt?.[pid]) !== 'EXITED') || this.hasEscapedProcesses(task)
+      ? { code: 'PROCESS_TERMINATION_UNCONFIRMED', message: '未能确认任务的所有执行进程已停止，工作区占用保留。' }
+      : recoverWorkspaceLease(id, task.lease);
+    if (blocked) {
+      if (task.result.errorCode !== blocked.code || task.result.currentPhase !== 'STOPPING' || task.result.errorMessage !== blocked.message) {
+        this.pending(task, blocked.code, blocked.message);
+      }
+      return;
+    }
+    try {
+      this.finish(task, task.pendingOutcome ?? { status: 'ERROR', executionStatus: 'WORKER_INTERRUPTED', errorCode: 'WORKER_INTERRUPTED',
+        failureStage: this.failureStage(task.result.currentPhase) ?? 'CLI', errorMessage: '任务执行进程已退出；已有文件、会话和结果片段保留。' });
+    } catch (error) { this.pending(task, failureCode(error), String(error)); return; }
+    try { removeTaskInput(id); } catch (error) { logger.warn('Task input cleanup failed:', error); }
   }
   public attachLocal(id: string): TaskRecord {
     const task = this.get(id);
@@ -85,10 +93,11 @@ export class TaskTracker {
     task.remote = false; task.ready = true; task.abortController = new AbortController(); this.persist(task, true);
     return task;
   }
-  public persist(task: TaskRecord, immediate = false): void {
+  public persist(task: TaskRecord, immediate = false, final?: TaskResult): void {
     const write = () => {
       task.persistTimer = undefined;
-      saveTask({ version: 1, result: task.result, startedAt: task.startedAt, childPids: task.childPids,
+      saveTask({ version: 1, result: final ?? task.result, pendingOutcome: final ? undefined : task.pendingOutcome,
+        startedAt: task.startedAt, childPids: task.childPids,
         ownerPid: task.ownerPid, workerPid: task.workerPid, token: task.token, ready: task.ready,
         ownerCreatedAt: task.ownerCreatedAt, workerCreatedAt: task.workerCreatedAt, childCreatedAt: task.childCreatedAt, posixJobToken: task.posixJobToken,
         heartbeatAt: task.heartbeatAt, lease: task.lease });
@@ -125,12 +134,16 @@ export class TaskTracker {
     return { elapsedSeconds: Math.max(task.result.elapsedSeconds ?? 0, (Date.now() - task.startedAt) / 1000),
       lastObservedAt: new Date().toISOString() };
   }
-  public update(task: TaskRecord, data: Partial<TaskResult>, effective = false): void {
-    const result = addFailureDetails({ ...task.result, ...data, ...(task.result.status === 'RUNNING' ? this.observed(task) : {}),
+  private changed(task: TaskRecord, data: Partial<TaskResult>, effective: boolean): TaskResult {
+    // 观察者恢复已退出的 worker 时，保留它最后一次确认的执行时长。
+    const result = addFailureDetails({ ...task.result, ...data, ...(!task.remote && task.result.status === 'RUNNING' ? this.observed(task) : {}),
       revision: task.result.revision + 1 });
-    if (effective) result.lastProgressAt = new Date().toISOString();
+    if (effective && !task.remote) result.lastProgressAt = new Date().toISOString();
     if (significantChange(task.result, result)) result.progressRevision = task.result.progressRevision + 1;
-    task.result = result;
+    return result;
+  }
+  public update(task: TaskRecord, data: Partial<TaskResult>, effective = false): void {
+    task.result = this.changed(task, data, effective);
     this.persist(task); this.notify(task.result.taskId!, task);
   }
   public output(task: TaskRecord): void {
@@ -158,12 +171,33 @@ export class TaskTracker {
       managedProcess: unknown || task.result.executionStatus === 'PROCESS_TERMINATION_UNCONFIRMED' ? 'UNKNOWN'
         : children.includes('ALIVE') ? 'ALIVE' : task.result.executionStarted ? 'EXITED' : 'NOT_STARTED' });
   }
+  private pending(task: TaskRecord, code: string, message: string): void {
+    task.result = this.changed(task, { currentPhase: 'STOPPING', executionStatus: code, errorCode: code, errorMessage: message,
+      failureStage: 'STOPPING', managedProcess: 'UNKNOWN', nextAction: task.remote ? '后台进程已退出，请核查租约记录和停止凭据后重查，不要重复提交。'
+        : '请查询并重试取消以完成收尾，不要重复提交。', exitReason: null, resumeExample: null }, false);
+    try { this.persist(task, true); } catch (error) { logger.error('Cleanup status could not be saved:', error); }
+    if (!task.remote) this.notify(task.result.taskId!, task);
+  }
+  public completeExecution(task: TaskRecord, outcome: TaskOutcome): void {
+    task.pendingOutcome = outcome;
+    try {
+      releaseWorkspaceLease(task.result.taskId!);
+      this.finish(task, outcome);
+    } catch (error) { this.pending(task, failureCode(error), String(error)); }
+  }
   public finish(task: TaskRecord, data: Partial<TaskResult> & { status: Exclude<TaskResult['status'], 'RUNNING'> }): void {
     if (task.result.status !== 'RUNNING') return;
-    this.update(task, { ...data, ...partialOutput(task.result.taskId!, { ...task.result, ...data }), failureStage: data.errorCode ? data.failureStage ?? task.result.failureStage ?? this.failureStage(task.result.currentPhase) : null,
+    const id = task.result.taskId!;
+    const result = this.changed(task, { ...data, ...partialOutput(id, { ...task.result, ...data }), failureStage: data.errorCode ? data.failureStage ?? task.result.failureStage ?? this.failureStage(task.result.currentPhase) : null,
         errorMessage: data.errorMessage ?? data.errorCode ?? null, nextAction: null, lastActivity: task.result.lastActivity ?? this.activity(task.result),
+      managedProcess: task.result.executionStarted ? 'EXITED' : 'NOT_STARTED', exitReason: null, resumeExample: null,
       currentPhase: 'IDLE', activeTool: null, activeFile: null, recentCommand: null }, true);
-    this.persist(task, true);
+    // 落盘前不公布终态，也不清掉仅存的部分结论。
+    this.persist(task, true, result);
+    task.result = result;
+    task.pendingOutcome = undefined;
+    if (result.status === 'SUCCESS') removeTemporaryOutput(id);
+    if (!task.remote) this.notify(id, task);
     try { pruneTasks(); } catch (error) { logger.warn('Completed task cleanup failed:', error); }
     this.prune();
   }
@@ -218,6 +252,7 @@ export class TaskTracker {
   public async cancel(id: string, reason = 'CANCELLED'): Promise<TaskRecord | undefined> {
     const task = this.get(id); if (!task || task.result.status !== 'RUNNING') return task;
     if (task.remote) {
+      if (identityState(task.ownerPid, task.ownerCreatedAt, task.heartbeatAt) === 'EXITED') return task;
       const revision = task.result.revision;
       requestCancellation(task, reason === 'TIMEOUT' ? 'TIMEOUT' : 'CANCELLED');
       const end = Date.now() + 15000;
@@ -229,9 +264,10 @@ export class TaskTracker {
       return this.get(id);
     }
     if (!task.cancellation) task.cancellation = (async () => {
-      if (!task.abortController?.signal.aborted) task.abortController?.abort(reason);
+      if (!task.pendingOutcome && !task.abortController?.signal.aborted) task.abortController?.abort(reason);
       if (task.completion) await task.completion;
       if (task.result.status !== 'RUNNING') return;
+      if (task.pendingOutcome) { this.completeExecution(task, task.pendingOutcome); return; }
       let targets: number[];
       try { targets = [...new Set([...task.childPids, ...this.escapedPids(task)])]; }
       catch (error) {

@@ -153,6 +153,21 @@ test('read-only audits do not count commands and reject invalid or missing guard
   assert.throws(() => audit.verify(log), /could not be identified/);
 });
 
+test('read-only rejects unresolved active steps and incomplete native read evidence but accepts a late name', () => {
+  const log = path.join(suite, 'native-steps.log'), audit = new ReadonlyAudit();
+  const step = { toolConversationId: 'trajectory', stepIndex: 2, stepId: 'trajectory:2' };
+  const read = { tool: 'view_file', denied: false, conversationId: 'trajectory', stepIdx: 1, callId: 'first' };
+  fs.writeFileSync(log, JSON.stringify(read) + '\n');
+  audit.observe({ kind: 'tool_end', tool: 'view_file', ...step, stepIndex: 1, stepId: 'trajectory:1' });
+  audit.observe({ kind: 'tool_start', ...step });
+  assert.throws(() => audit.verify(log), /READONLY_GUARD_UNAVAILABLE/);
+  audit.observe({ kind: 'tool_update', tool: 'view_file', ...step });
+  audit.observe({ kind: 'tool_end', tool: 'view_file', ...step });
+  assert.throws(() => audit.verify(log), /READONLY_GUARD_UNAVAILABLE/);
+  fs.appendFileSync(log, JSON.stringify({ ...read, stepIdx: 2, callId: 'second' }) + '\n');
+  audit.verify(log);
+});
+
 test('read-only needs a matching PreToolUse denial for a prohibited terminal step', () => {
   const log = path.join(suite, 'correlated-readonly-audit.log');
   const conversation = 'synthetic-trajectory';

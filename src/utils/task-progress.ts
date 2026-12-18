@@ -6,7 +6,7 @@ const edits = new Set(['write_file', 'edit_file', 'write_to_file', 'replace_file
 
 function nextPhase(phase: TaskResult['currentPhase'], event: CliProgressEvent): TaskResult['currentPhase'] {
   if (phase === 'STOPPING') return phase;
-  if (event.kind === 'tool_start' && event.tool && edits.has(event.tool)) return 'CODING';
+  if (event.tool && edits.has(event.tool)) return 'CODING';
   return phase === 'PREPARING' && event.kind !== 'upstream' ? 'ANALYZING' : phase;
 }
 
@@ -14,7 +14,10 @@ function nextPhase(phase: TaskResult['currentPhase'], event: CliProgressEvent): 
 export class TaskProgress {
   readonly filesRead = new Set<string>();
   readonly commands = new Map<string, string>();
-  private readonly steps = new Set<string>();
+  // 每步只保留是否已计为命令。正文只供中断摘要使用。
+  private readonly steps = new Map<string, boolean>();
+  private readonly active = new Map<string, TaskResult['recentTools'][number]>();
+  private commandsRun = 0;
   private responseStep?: string;
 
   observe(event: CliProgressEvent, previous: TaskResult): Partial<TaskResult> {
@@ -31,17 +34,25 @@ export class TaskProgress {
     }
     // 名称和参数可能晚于首次 ACTIVE 到达，分别按步骤计数。
     const { stepId, tool = null, file = null, command = null } = event;
-    this.steps.add(stepId);
-    if (tool === 'run_command' && command) this.commands.set(stepId, command);
+    const counted = this.steps.get(stepId);
+    if (tool === 'run_command' && command) {
+      if (!counted) this.commandsRun++;
+      if (!counted || this.commands.has(stepId)) this.commands.set(stepId, command.slice(0, 512));
+      if (this.commands.size > 20) this.commands.delete(this.commands.keys().next().value!);
+      this.steps.set(stepId, true);
+    } else if (counted === undefined) this.steps.set(stepId, false);
     if (tool && file && fileReads.has(tool)) this.filesRead.add(file);
     const recentTools = [...previous.recentTools];
     const index = recentTools.findIndex(item => item.stepId === stepId);
-    recentTools[index < 0 ? recentTools.length : index] = { stepId, stepIndex: event.stepIndex ?? null, tool, file, command,
+    const item: TaskResult['recentTools'][number] = { stepId, stepIndex: event.stepIndex ?? null, tool, file, command,
       state: event.kind === 'tool_end' ? 'DONE' : 'ACTIVE', success: event.success ?? null };
+    recentTools[index < 0 ? recentTools.length : index] = item;
     if (recentTools.length > 5) recentTools.shift();
-    const active = recentTools.filter(item => item.state === 'ACTIVE').at(-1);
+    if (item.state === 'DONE') this.active.delete(stepId);
+    else this.active.set(stepId, item);
+    const active = [...this.active.values()].at(-1);
     return { currentPhase, recentTools, lastActivity: { phase: currentPhase, tool, file, command },
       activeTool: active?.tool ?? null, activeFile: active?.file ?? null, recentCommand: active?.command ?? null,
-      progress: { ...previous.progress, filesRead: this.filesRead.size, commandsRun: this.commands.size, toolCalls: this.steps.size } };
+      progress: { ...previous.progress, filesRead: this.filesRead.size, commandsRun: this.commandsRun, toolCalls: this.steps.size } };
   }
 }

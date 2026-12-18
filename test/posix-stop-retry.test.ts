@@ -70,8 +70,8 @@ function fixture(t: TestContext, name: string, withToken = true) {
   t.mock.method(fs.promises, 'readFile', async (file: string) => environment(file));
   assert.equal(acquireWorkspaceLease(id, workspace, token), true);
   const lease = workspaceLeaseReference(id), tracker = new TaskTracker();
-  const task = tracker.create({ taskId: id, workspaceDir: workspace }, token);
-  task.lease = lease; task.completion = Promise.resolve();
+  const task = tracker.create({ taskId: id, workspaceDir: workspace }, { posixJobToken: token, lease });
+  task.completion = Promise.resolve();
   tracker.trackPid(task, dead, true); updateLeaseChild(id, dead, true);
   tracker.update(task, { executionStarted: true, currentPhase: 'STOPPING', response: 'kept partial',
     errorCode: 'PROCESS_TERMINATION_UNCONFIRMED', executionStatus: 'PROCESS_TERMINATION_UNCONFIRMED' });

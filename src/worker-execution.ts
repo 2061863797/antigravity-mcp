@@ -7,8 +7,7 @@ import { taskTracker, type TaskRecord } from './utils/task-tracker.js';
 import { sessionManager } from './utils/session-manager.js';
 import { CliEventParser, type CliResultEnvelope } from './utils/cli-events.js';
 import { failureCode, type TaskResult } from './utils/task-result.js';
-import { logger } from './utils/logger.js';
-import { stateHome, partialFile, guardLogFile } from './utils/task-store.js';
+import { stateHome, partialFile, guardLogFile, type TaskOutcome } from './utils/task-store.js';
 import { isQuotaExhaustion } from './utils/native-quota.js';
 import { snapshotWorkspace, compareWorkspace } from './utils/workspace-change.js';
 import { exitFailureMessage } from './utils/exit-codes.js';
@@ -73,7 +72,7 @@ function trackStream(task: TaskRecord, { options, model, effort, workspace }: Pr
   return {
     parser, finish, audit,
     checkStream() { if (streamFailure) throw streamFailure; },
-    saveProgress() { partial.footer([...progress.filesRead], [...progress.commands.values()]); },
+    saveProgress() { partial.footer([...progress.filesRead], [...progress.commands.values()], task.result.progress.commandsRun); },
   };
 }
 
@@ -102,7 +101,7 @@ export async function runTask(task: TaskRecord, prepared: PreparedExecution): Pr
   const track = (pid: number, add: boolean, createdAt?: string) => { taskTracker.trackPid(task, pid, add, createdAt); updateLeaseChild(taskId, pid, add, createdAt); };
   let failureStage: NonNullable<TaskResult['failureStage']> = 'PREPARING';
   let stopped = true;
-  let outcome: Parameters<typeof taskTracker.finish>[1] | undefined;
+  let outcome: TaskOutcome | undefined;
   let saveProgress: (() => void) | undefined;
   try {
     checkAbort(active);
@@ -151,17 +150,14 @@ export async function runTask(task: TaskRecord, prepared: PreparedExecution): Pr
     }
     if (code === 'TIMEOUT' && !aborted) controller.abort('TIMEOUT');
     if (task.result.executionStarted) saveProgress?.();
-    const failure = { executionStatus: code, errorCode: code, failureStage, errorMessage: String(error), response: task.result.response || String(error) };
+    if (!task.result.response) taskTracker.update(task, { response: String(error) });
+    const failure = { executionStatus: code, errorCode: code, failureStage, errorMessage: String(error) };
     if (code === 'PROCESS_TERMINATION_UNCONFIRMED') taskTracker.update(task, { ...failure, nextAction: null, currentPhase: 'STOPPING' });
     else outcome = { ...failure, status: code === 'TIMEOUT' || code === 'CANCELLED' ? code : 'ERROR' };
   } finally {
     clearTimeout(deadlineTimer);
     active.signal.removeEventListener('abort', stopping);
-    if (stopped) releaseWorkspaceLease(taskId);
+    if (!outcome && stopped) releaseWorkspaceLease(taskId);
   }
-  // 成功时正式回答已在 response 中，部分结论和守卫记录不再需要。
-  if (outcome?.status === 'SUCCESS') for (const file of [partialFile(taskId), guardLogFile(taskId)]) {
-    try { fs.rmSync(file, { force: true }); } catch (error) { logger.warn('Temporary task file cleanup failed:', error); }
-  }
-  if (outcome) taskTracker.finish(task, outcome);
+  if (outcome) taskTracker.completeExecution(task, outcome);
 }

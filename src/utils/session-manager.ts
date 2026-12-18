@@ -2,15 +2,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { z } from 'zod';
+import { conversationId, effort, model } from './input-fields.js';
 import { canonicalPath } from './paths.js';
 import { stateHome, writeJson } from './task-store.js';
 
-const SessionSchema = z.object({ conversationId: z.string().min(1).max(256), workspaceDir: z.string().min(1),
+const SessionSchema = z.object({ conversationId, workspaceDir: z.string().min(1),
   // 仅用于读取旧隔离会话的源目录别名；新会话只绑定实际目录。
   sourceWorkspaceDir: z.string().optional(),
   taskId: z.string().regex(/^[a-zA-Z0-9_-]{1,200}$/).optional(),
-  model: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/).optional(),
-  effort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).optional() });
+  model, effort: effort.optional() });
 type SessionSettings = Pick<z.infer<typeof SessionSchema>, 'model' | 'effort'>;
 const same = (left: string, right: string) => {
   const normalize = (value: string) => process.platform === 'win32' ? canonicalPath(value).toLowerCase() : canonicalPath(value);

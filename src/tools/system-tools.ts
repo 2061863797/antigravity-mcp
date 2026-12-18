@@ -32,7 +32,7 @@ export function registerSystemTools(server: McpServer) {
     if (task && result.status !== 'RUNNING') markCollected(task_id);
     return payloadStatus('task', view === 'summary' ? summarizeTask(result) : result);
   });
-  registerTool(server, 'antigravity_cancel_task', '停止指定任务和子进程，保留文件改动。确认进程停止才释放工作区；重复取消已完成任务不会改变结果。', input,
+  registerTool(server, 'antigravity_cancel_task', '停止指定任务和子进程，保留文件改动。确认进程停止才释放工作区。执行已结束时只重试收尾，保留原执行结果。', input,
     async ({ task_id }) => {
       const task = await taskTracker.cancel(task_id); if (!task) return missing(task_id);
       const result = taskTracker.report(task); if (result.status !== 'RUNNING') markCollected(task_id);

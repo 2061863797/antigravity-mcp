@@ -56,6 +56,7 @@ test('a reused owner PID still needs Windows Job proof before ending the old tas
   const pending = tracker.get('reused-owner')!;
   assert.equal(pending.result.status, 'RUNNING');
   assert.equal(pending.result.errorCode, 'PROCESS_TERMINATION_UNCONFIRMED');
+  assert.equal(pending.result.elapsedSeconds, 7, 'recovery time is not execution time');
   assert.throws(() => acquireWorkspaceLease('reused-successor', workspace), /PROCESS_TERMINATION_UNCONFIRMED/);
   assert(fs.existsSync(file));
   assert.equal(process.kill(process.pid, 0), true, 'the recycled PID still belongs to this live process');

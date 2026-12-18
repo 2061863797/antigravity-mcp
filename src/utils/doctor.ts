@@ -7,6 +7,7 @@ import { ensureAgyVersion, MIN_AGY_VERSION } from './agy-version.js';
 import { localWorkspaceStateDirectory, publishNewJson, stateHome, taskStateDirectory, workspaceLeaseDirectory } from './task-store.js';
 import { failureCode } from './task-result.js';
 import { powershellPath } from './process-identity.js';
+import { checkWorkspaceRecords } from './workspace-lease.js';
 
 export interface DoctorCheck { name: 'agy' | 'config' | 'stateDir' | 'powershell'; ok: boolean; skipped?: boolean; detail: Record<string, unknown> }
 export interface DoctorReport { ok: boolean; checks: DoctorCheck[] }
@@ -76,18 +77,22 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   } catch (error) { checks.push({ name: 'config', ok: false, detail: { path: configPath, error: message(error) } }); }
 
   let leaseDirectory: string | undefined;
+  let atomicHardLinks = false;
   try {
     leaseDirectory = path.resolve(workspaceLeaseDirectory());
     const home = path.resolve(stateHome());
     const testedDirectory = existingStateDirectory(leaseDirectory, home);
     const taskDirectory = existingStateDirectory(path.resolve(taskStateDirectory()), home);
     probeWorkspaceState(testedDirectory);
+    atomicHardLinks = true;
     if (taskDirectory !== testedDirectory) probeTaskRecordState(taskDirectory);
+    checkWorkspaceRecords();
     checks.push({ name: 'stateDir', ok: true, detail: { path: leaseDirectory, testedDirectory, taskDirectory, atomicHardLinks: true } });
   } catch (error) {
     const errorCode = failureCode(error, 'STATE_DIR_UNAVAILABLE');
-    checks.push({ name: 'stateDir', ok: false, detail: { path: leaseDirectory ?? null, atomicHardLinks: false, errorCode,
-      error: message(error), hint: '将 ANTIGRAVITY_MCP_STATE_HOME 指向已有且可写、支持原子硬链接的本机目录（Windows 例如 NTFS），不使用同步目录或网络盘。' } });
+    checks.push({ name: 'stateDir', ok: false, detail: { path: leaseDirectory ?? null, atomicHardLinks, errorCode,
+      error: message(error), hint: errorCode.startsWith('LEASE_') ? '稍后复查协调记录及相关进程。未确认停止前不要移除记录。'
+        : '将 ANTIGRAVITY_MCP_STATE_HOME 指向已有且可写、支持原子硬链接的本机目录（Windows 例如 NTFS），不使用同步目录或网络盘。' } });
   }
 
   if ((options.platform ?? process.platform) !== 'win32') {

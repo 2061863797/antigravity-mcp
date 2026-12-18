@@ -137,23 +137,32 @@ type AuditStep = { tool: string; key?: string; endedWithFailure: boolean };
 type Denials = { callIds: Set<string>; complete: boolean };
 
 export class ReadonlyAudit {
-  private sawTool = false;
   private violation?: string;
   private unidentified = false;
+  private readonly unnamed = new Set<string>();
+  private readonly reads = new Map<string, string>();
   private readonly prohibited = new Map<string, AuditStep>();
 
   observe(event: CliProgressEvent): void {
     if (!event.kind.startsWith('tool_')) return;
-    this.sawTool = true;
     if (!event.stepId) { this.unidentified = true; return; }
     const previous = this.prohibited.get(event.stepId);
-    if (!event.tool) { if (event.kind === 'tool_end') this.unidentified = true; return; }
+    if (!event.tool) {
+      if (event.kind === 'tool_end') this.unidentified = true;
+      else this.unnamed.add(event.stepId);
+      return;
+    }
+    this.unnamed.delete(event.stepId);
     if (previous && previous.tool !== event.tool) { this.unidentified = true; return; }
-    if (READ_TOOLS.includes(event.tool)) return;
+    const key = stepKey(event.toolConversationId, event.stepIndex, event.tool);
+    if (READ_TOOLS.includes(event.tool)) {
+      this.reads.set(event.stepId, key ?? event.tool);
+      return;
+    }
     if (event.kind === 'tool_end' && event.success === true) this.violation ??= event.tool;
     if (this.prohibited.size >= 512 && !previous) { this.unidentified = true; return; }
     this.prohibited.set(event.stepId, {
-      tool: event.tool, key: stepKey(event.toolConversationId, event.stepIndex, event.tool),
+      tool: event.tool, key,
       endedWithFailure: event.kind === 'tool_end' && event.success === false,
     });
   }
@@ -165,9 +174,10 @@ export class ReadonlyAudit {
   }
 
   verify(file: string): void {
-    if (this.unidentified) throw new Error('READONLY_GUARD_UNAVAILABLE: tool activity could not be identified');
-    if (!this.sawTool) return; // Pure text with no observed tool events does not need a guard log.
+    if (this.unidentified || this.unnamed.size) throw new Error('READONLY_GUARD_UNAVAILABLE: tool activity could not be identified');
+    if (!this.reads.size && !this.prohibited.size) return;
     const denials = new Map<string, Denials>();
+    const allowed = new Map<string, number>();
     try {
       const lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean);
       if (!lines.length) throw new Error('empty hook audit');
@@ -175,8 +185,11 @@ export class ReadonlyAudit {
         const record = JSON.parse(line) as Record<string, unknown>;
         const { tool, denied, conversationId, stepIdx, callId } = record;
         if (typeof tool !== 'string' || typeof denied !== 'boolean') throw new Error('invalid hook record');
-        if (READ_TOOLS.includes(tool)) continue;
         const key = stepKey(conversationId, stepIdx, tool);
+        if (READ_TOOLS.includes(tool)) {
+          if (!denied) allowed.set(key ?? tool, (allowed.get(key ?? tool) ?? 0) + 1);
+          continue;
+        }
         if (!key) continue;
         const item = denials.get(key) ?? { callIds: new Set<string>(), complete: true };
         if (typeof callId === 'string' && callId.length > 0) item.callIds.add(callId);
@@ -185,6 +198,11 @@ export class ReadonlyAudit {
         denials.set(key, item);
       }
     } catch (error) { throw new Error('READONLY_GUARD_UNAVAILABLE: missing or invalid hook audit', { cause: error }); }
+    for (const key of this.reads.values()) {
+      const count = allowed.get(key);
+      if (!count) throw new Error('READONLY_GUARD_UNAVAILABLE: 缺少对应读取步骤的守卫记录。');
+      allowed.set(key, count - 1);
+    }
     for (const { tool, key, endedWithFailure } of this.prohibited.values()) {
       const match = key ? denials.get(key) : undefined;
       // Ordinary errors, missing terminal events and ambiguous/reused guard records are

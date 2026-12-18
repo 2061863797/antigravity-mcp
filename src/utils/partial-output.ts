@@ -33,12 +33,12 @@ export class PartialOutput {
     this.append(delta);
   }
   // 失败收尾时附上已读文件和命令，便于续接时说明进度。
-  public footer(files: string[], commands: string[]): void {
-    const list = (items: string[], limit: number) => items.slice(-limit).map(item => '- ' + item.slice(0, 512)).join('\n')
-      + (items.length > limit ? `\n- …另有 ${items.length - limit} 项` : '');
+  public footer(files: string[], commands: string[], commandCount: number): void {
+    const list = (items: string[], count: number) => items.map(item => '- ' + item.slice(0, 512)).join('\n')
+      + (count > items.length ? `\n- …另有 ${count - items.length} 项` : '');
     const parts = ['\n\n---\n[执行中断时的进度]'];
-    if (files.length) parts.push(`已读文件（${files.length}）：\n` + list(files, 40));
-    if (commands.length) parts.push(`已运行命令（${commands.length}）：\n` + list(commands, 20));
+    if (files.length) parts.push(`已读文件（${files.length}）：\n` + list(files.slice(-40), files.length));
+    if (commandCount) parts.push(`已运行命令（${commandCount}）：\n` + list(commands, commandCount));
     // 进度清单有条数上限，不受文字上限约束。
     if (parts.length > 1 && !this.failed) {
       try { fs.appendFileSync(this.file, parts.join('\n') + '\n', { mode: 0o600 }); } catch (error) { this.fail(error); }

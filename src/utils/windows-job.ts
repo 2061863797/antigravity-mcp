@@ -392,8 +392,7 @@ public class SuspendedJobLauncher {
         finally { CloseHandle(job); }
     }
 
-    public static int RunInJob(string cmdLine, string cwd, int ownerPid, string ownerCreatedAt, string proofFile, string proofToken, out int childPid) {
-        childPid = 0;
+    public static int RunInJob(string cmdLine, string cwd, int ownerPid, string ownerCreatedAt, string proofFile, string proofToken) {
         IntPtr hJob = CreateJobObject(IntPtr.Zero, JobName(proofToken));
         int createError = Marshal.GetLastWin32Error();
         if (hJob == IntPtr.Zero) return -1;
@@ -427,7 +426,6 @@ public class SuspendedJobLauncher {
             throw new System.ComponentModel.Win32Exception(code);
         }
 
-        childPid = pi.dwProcessId;
         if (!AssignProcessToJobObject(hJob, pi.hProcess)) {
             TerminateProcess(pi.hProcess, 1); CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(hJob);
             throw new System.ComponentModel.Win32Exception();
@@ -500,9 +498,8 @@ if ([Environment]::GetEnvironmentVariable('AGY_MCP_JOB_WATCHER', [EnvironmentVar
 [Environment]::SetEnvironmentVariable('AGY_MCP_CWD', $null, [EnvironmentVariableTarget]::Process)
 [Environment]::SetEnvironmentVariable('AGY_MCP_OWNER_PID', $null, [EnvironmentVariableTarget]::Process)
 [Environment]::SetEnvironmentVariable('AGY_MCP_OWNER_CREATED_AT', $null, [EnvironmentVariableTarget]::Process)
-$pidOut = 0
 try {
-    $code = [SuspendedJobLauncher]::RunInJob($cmdLine, $cwd, $ownerPid, $ownerCreatedAt, $proofFile, $proofToken, [ref]$pidOut)
+    $code = [SuspendedJobLauncher]::RunInJob($cmdLine, $cwd, $ownerPid, $ownerCreatedAt, $proofFile, $proofToken)
     exit $code
 } catch {
     [Console]::Error.WriteLine("AGY_MCP_JOB_FAILURE: " + $_.Exception.Message)

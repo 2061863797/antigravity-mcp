@@ -25,7 +25,7 @@ const { captureCreatedAt, identityState } = await import('../src/utils/process-i
 const { ConfigManager } = await import('../src/utils/config-manager.js');
 const { sessionManager } = await import('../src/utils/session-manager.js');
 const { queryNativeQuota } = await import('../src/utils/native-quota.js');
-const { readTask, taskFile } = await import('../src/utils/task-store.js');
+const { readTask, taskFile, partialFile } = await import('../src/utils/task-store.js');
 const { createAntigravityServer } = await import('../src/server.js');
 const { normalizeResult, summarizeTask, TaskSummarySchema } = await import('../src/utils/register-tool.js');
 const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
@@ -46,7 +46,8 @@ const workerFault = async <T>(operation: 'renameSync' | 'unlinkSync', needle: st
   const marker = write(suite, crypto.randomUUID() + '.fault', 'enabled');
   const preload = write(suite, crypto.randomUUID() + '.mjs', "import fs from 'node:fs';if(process.argv.some(value=>/task-worker\\.(ts|js)$/.test(value))){const original=fs." + operation +
     ";fs." + operation + "=(...args)=>{if(fs.existsSync(" + JSON.stringify(marker) + ")&&String(args[" + (operation === 'renameSync' ? 1 : 0) + "]).includes(" + JSON.stringify(needle) +
-    ")" + (operation === 'unlinkSync' ? "&&String(args[0]).endsWith('.json')" : "") +
+    ")" + (operation === 'unlinkSync' ? "&&String(args[0]).endsWith('.json')" :
+      needle === '.task.json' ? "&&JSON.parse(fs.readFileSync(args[0],'utf8')).result.status==='SUCCESS'" : "") +
     ")throw Object.assign(new Error(" + JSON.stringify(operation === 'unlinkSync' ? 'LEASE_RELEASE_FAILED: injected worker refusal' : 'EACCES: injected worker refusal') + "),{code:'EACCES'});return original(...args)};}");
   const previous = process.env.NODE_OPTIONS; process.env.NODE_OPTIONS = (previous ?? '') + ' --import ' + pathToFileURL(preload).href;
   try { return await action(); }
@@ -1010,6 +1011,19 @@ test('corrupt durable records fail explicitly without launching or overwriting a
   try { assert.throws(() => new TaskTracker().get(result.taskId!), /TASK_RECORD_INVALID/); assert.equal(fs.readFileSync(file, 'utf8'), '{damaged'); assert.equal(startCount(), count); }
   finally { fs.writeFileSync(file, bytes); }
 });
+test('initial task publication includes its lease and deadline in a single complete snapshot', async t => {
+  const rename = fs.renameSync, writes: ReturnType<typeof readTask>[] = [];
+  t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+    if (String(to).endsWith('.task.json')) writes.push(JSON.parse(fs.readFileSync(from, 'utf8')));
+    rename(from, to);
+  });
+  const response = await run(fixture('initial-record'), {}, { executionTimeoutMs: 20000 });
+  assert.equal(response.status, 'SUCCESS');
+  const initial = writes.filter(row => row?.result.taskId === response.taskId && !row.workerPid);
+  assert.equal(initial.length, 1);
+  assert(initial[0]?.lease);
+  assert.equal(Date.parse(initial[0].result.deadlineAt!), initial[0].startedAt + 20000);
+});
 test('durable state and lease handoff failures reject without starting a model or leaving a directory occupied', async () => {
   const original = fs.renameSync, count = startCount();
   for (const needle of ['antigravity-mcp-jobs-v1', 'antigravity-mcp-leases']) {
@@ -1282,20 +1296,40 @@ test('observer failures cannot cancel a successful task', async () => {
   const result = await run(fixture('observer-failure'), { delay: 200 }, { onProgress: async () => { called++; throw new Error('observer failed'); } });
   assert(called); assert.equal(result.status, 'SUCCESS');
 });
-test('lease cleanup failure stays pending and cancellation retries release without reverting files', async () => {
+test('lease cleanup failure stays pending and cancellation restores the original successful answer', async () => {
   const workspace = fixture('lease-cleanup'), mutableFs = fs as unknown as { unlinkSync: typeof fs.unlinkSync }, original = fs.unlinkSync;
   mutableFs.unlinkSync = file => {
     if (String(file).includes('antigravity-mcp-leases') && String(file).endsWith('.json')) throw new Error('LEASE_RELEASE_FAILED: injected refusal');
     original(file);
   };
   let result: Awaited<ReturnType<typeof run>>;
-  try { result = await workerFault('unlinkSync', 'antigravity-mcp-leases', () => run(workspace, { writes: { 'a.txt': 'kept' } })); }
+  try { result = await workerFault('unlinkSync', 'antigravity-mcp-leases', () => run(workspace, { response: 'original answer', writes: { 'a.txt': 'kept' } })); }
   finally { mutableFs.unlinkSync = original; }
   assert.equal(result.status, 'RUNNING'); assert.equal(result.errorCode, 'LEASE_RELEASE_FAILED'); assert.equal(result.currentPhase, 'STOPPING');
   assert.equal(acquireWorkspaceLease('cleanup-contender', workspace), false);
-  assert.equal((await taskTracker.cancel(result.taskId!))?.result.status, 'CANCELLED');
+  assert.equal((await taskTracker.cancel(result.taskId!))?.result.status, 'SUCCESS');
+  assert.equal(result.response, 'original answer');
+  const restored = new TaskTracker().get(result.taskId!)!.result;
+  assert.equal(restored.response, 'original answer');
+  assert.deepEqual(restored.usage, { input_tokens: 12, output_tokens: 4 });
+  assert.equal(restored.errorCode, null);
   assert.equal(acquireWorkspaceLease('cleanup-contender', workspace), true); releaseWorkspaceLease('cleanup-contender');
   assert.equal(fs.readFileSync(path.join(workspace, 'a.txt'), 'utf8'), 'kept');
+});
+test('final save retry preserves the answer and does not delete partial text until success is durable', async () => {
+  const workspace = fixture('final-save'), count = startCount();
+  const result = await workerFault('renameSync', '.task.json', () => run(workspace, { response: 'final answer',
+    steps: [{ step_index: 9, step_type: 'agent_response', state: 'DONE', text_delta: 'partial text' }] }));
+  assert.equal(result.errorCode, 'TASK_SAVE_FAILED');
+  const id = result.taskId!, partial = partialFile(id);
+  const retained = fs.existsSync(partial) && fs.readFileSync(partial, 'utf8').includes('partial text');
+  const done = await taskTracker.cancel(id);
+  assert(retained);
+  assert.equal(result.response, 'final answer');
+  assert.equal(done?.result.status, 'SUCCESS');
+  assert.equal(new TaskTracker().get(id)?.result.response, 'final answer');
+  assert.equal(startCount(), count + 1);
+  await waitFor(() => !fs.existsSync(partial));
 });
 test('a missing explicit CLI fails before preparation instead of falling back or blaming its output', async () => {
   const previous = process.env.AGY_PATH, count = startCount(); process.env.AGY_PATH = path.join(suite, 'missing-agy.exe');

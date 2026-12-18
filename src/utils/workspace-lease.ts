@@ -7,6 +7,8 @@ import { publishNewJson, writeJson, readTask, workspaceLeaseDirectory as root, l
 import { identityState, requireSelfIdentity } from './process-identity.js';
 import { findPidsByEnvTokenSync } from './process-killer.js';
 import { hasWindowsJobReceipt, type WindowsJobReceipt } from './windows-job.js';
+import { failureCode } from './task-result.js';
+import { logger } from './logger.js';
 
 const pidSchema = z.number().int().positive().safe();
 const createdAt = z.string().regex(/^[0-9]{1,30}$/);
@@ -61,10 +63,33 @@ const busy = Symbol('workspace-guard-busy');
 const rescan = Symbol('workspace-lease-generation-changed');
 const pause = new Int32Array(new SharedArrayBuffer(4));
 const coordinationBusy = () => new Error('LEASE_COORDINATION_BUSY: 工作区租约正在交接或更新；请查询现有任务，稍后再重试。');
+// 只记录本进程已经离开临界区、但未能删除的 guard。每次补偿都重新核对令牌。
+const pendingGuards = new Map<string, string>();
+function clearGuard(file: string, token: string): void {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      if (readGuard(file)?.token === token) fs.unlinkSync(file);
+      pendingGuards.delete(file);
+      return;
+    } catch (error) {
+      if (absent(error)) { pendingGuards.delete(file); return; }
+      if (attempt === 2) {
+        pendingGuards.set(file, token);
+        logger.warn('LEASE_COORDINATION_BUSY: 租约操作已结束，等待重试清理协调记录', file, error);
+        return;
+      }
+      Atomics.wait(pause, 0, 0, 10);
+    }
+  }
+}
 function attemptGuard<T>(file: string, owner: GuardOwner, action: () => T, tryRepair: boolean, depth = 0): T | typeof busy {
-  if (publishNewJson(file, owner)) {
+  // 上次清理失败时仍持有原令牌，允许原进程继续完成交接或释放。
+  const pending = pendingGuards.get(file);
+  const retained = pending && readGuard(file)?.token === pending ? pending : undefined;
+  pendingGuards.delete(file);
+  if (retained || publishNewJson(file, owner)) {
     try { return action(); }
-    finally { try { fs.unlinkSync(file); } catch (error) { if (!absent(error)) throw error; } }
+    finally { clearGuard(file, retained ?? owner.token); }
   }
   if (!tryRepair || depth >= 4) return busy;
   const previous = readGuard(file);
@@ -136,14 +161,13 @@ function processesTerminated({ file, lease }: Snapshot): boolean {
   } catch { return false; } // No verified termination for an unreadable record or detached processes.
 }
 const stopUnconfirmed = (error: unknown) => error instanceof Error && error.message.startsWith('PROCESS_TERMINATION_UNCONFIRMED:');
-const coordContended = (error: unknown) => error instanceof Error && error.message.startsWith('LEASE_COORDINATION_BUSY:');
-
-export function recoverWorkspaceLease(taskId: string, reference: LeaseReference | null): boolean {
-  if (!reference) return true;
-  const observed = readBoundLease(taskId, reference);
-  if (!observed) return true;
+// 进程未确认、记录不可读或释放失败都应保留占用，并让状态查询返回可处理的诊断。
+export function recoverWorkspaceLease(taskId: string, reference: LeaseReference | null): { code: string; message: string } | undefined {
+  if (!reference) return;
   try {
-    if (!processesTerminated(observed)) return false;
+    const observed = readBoundLease(taskId, reference);
+    if (!observed) return;
+    if (!processesTerminated(observed)) return { code: 'PROCESS_TERMINATION_UNCONFIRMED', message: '租约中的执行进程尚未确认停止。' };
     const recovered = coordinate(() => {
       const current = readBoundLease(taskId, reference);
       if (!current) return true;
@@ -151,15 +175,21 @@ export function recoverWorkspaceLease(taskId: string, reference: LeaseReference 
       removeLease(current);
       return true;
     });
-    if (recovered) retireReceipt(observed);
-    return recovered;
+    if (!recovered) return { code: 'WORKSPACE_LEASE_GENERATION_CHANGED', message: '租约在核验期间发生变化，保留占用。' };
+    retireReceipt(observed);
   } catch (error) {
-    if (stopUnconfirmed(error) || coordContended(error)) return false;
-    throw error;
+    return { code: failureCode(error, 'LEASE_RELEASE_FAILED'), message: String(error) };
   }
 }
 
 const leaseFiles = () => fs.readdirSync(root()).filter(name => name.endsWith('.json')).map(name => path.join(root(), name));
+export function checkWorkspaceRecords(): void {
+  if (!fs.existsSync(root())) return;
+  const guard = path.join(root(), 'guard');
+  const held = readGuard(guard);
+  if (held) throw new Error('LEASE_COORDINATION_BUSY: ' + guard + ' 当前由 PID ' + held.ownerPid + ' 登记，请稍后复查，勿直接删除。');
+  for (const file of leaseFiles()) readLease(file);
+}
 export function acquireWorkspaceLease(taskId: string, directory: string, posixJobToken?: string): boolean {
   const workspace = workspaceKey(canonicalPath(directory));
   const existing = owned.get(taskId);
@@ -233,7 +263,7 @@ export function updateLeaseChild(taskId: string, pid: number, add: boolean, crea
   const children = add ? [...new Set([...item.lease.children, pid])] : item.lease.children.filter(p => p !== pid);
   changeOwned(item, { children, childCreatedAt });
 }
-export function workspaceWindowsJob(taskId: string): (WindowsJobReceipt & { beforeLaunch: () => void }) | undefined {
+export function workspaceWindowsJob(taskId: string): (WindowsJobReceipt & { beforeLaunch: () => () => void }) | undefined {
   if (process.platform !== 'win32') return;
   const item = owned.get(taskId);
   if (!item || item.lease.windowsJob !== 'unstarted' || item.lease.windowsReceipt !== 'directory') {
@@ -244,6 +274,12 @@ export function workspaceWindowsJob(taskId: string): (WindowsJobReceipt & { befo
     if (item.lease.windowsJob !== 'unstarted') throw new Error('WORKSPACE_LEASE_BINDING_INVALID');
     // No launcher is spawned before this same-generation transition is durably recorded.
     changeOwned(item, { windowsJob: 'may-have-started' }, true);
+    const generation = item.lease.generation;
+    // 仅创建方收到明确的 spawn 失败时可撤销；崩溃恢复和取消路径没有此能力。
+    return () => {
+      if (item.lease.generation !== generation) throw new Error('WORKSPACE_LEASE_GENERATION_CHANGED');
+      changeOwned(item, { windowsJob: 'unstarted' }, true);
+    };
   } };
 }
 export function releaseWorkspaceLease(taskId: string): void {
@@ -269,8 +305,11 @@ export function handoffWorkspaceLease(taskId: string, workerPid: number, created
   owned.delete(taskId);
 }
 function readBoundLease(taskId: string, reference: LeaseReference): Snapshot | undefined {
-  if (path.resolve(reference.file) !== path.resolve(root(), reference.token + '.json')) throw new Error('WORKSPACE_LEASE_INVALID');
-  const record = readLease(reference.file);
+  const file = path.resolve(root(), reference.token + '.json');
+  if (path.resolve(reference.file) !== file && !(process.platform === 'win32'
+      && workspaceKey(path.resolve(reference.file)) === workspaceKey(file)
+      && canonicalPath(path.dirname(reference.file)) === canonicalPath(root()))) throw new Error('WORKSPACE_LEASE_INVALID');
+  const record = readLease(file);
   if (record && (record.lease.token !== reference.token || record.lease.taskId !== taskId)) throw new Error('WORKSPACE_LEASE_BINDING_INVALID');
   return record;
 }

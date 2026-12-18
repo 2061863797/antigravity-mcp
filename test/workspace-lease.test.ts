@@ -8,8 +8,11 @@ import { fileURLToPath } from 'node:url';
 import { testTempRoot } from './helpers/temp-root.js';
 import { acquireWorkspaceLease, adoptWorkspaceLease, handoffWorkspaceLease, releaseWorkspaceLease, updateLeaseChild, workspaceLeaseReference, workspaceWindowsJob } from '../src/utils/workspace-lease.js';
 import { requireSelfIdentity } from '../src/utils/process-identity.js';
-import { TaskTracker } from '../src/utils/task-tracker.js';
-import { executeAgy } from '../src/agy-executor.js';
+import { TaskTracker, taskTracker } from '../src/utils/task-tracker.js';
+import { executeAgy, waitForTask } from '../src/agy-executor.js';
+import { runManagedProcess } from '../src/utils/managed-process.js';
+import { readTask, saveTask, taskFile, workspaceLeaseDirectory } from '../src/utils/task-store.js';
+import { runDoctor } from '../src/utils/doctor.js';
 
 const temp = fs.realpathSync.native(testTempRoot()), root = fs.mkdtempSync(path.join(temp, 'agy-lease-'));
 const state = path.join(root, 'state');
@@ -220,6 +223,134 @@ test('operations using an old local view must not overwrite or delete a newer le
     fs.writeFileSync(reference.file, previous);
     releaseWorkspaceLease(id);
   }
+});
+
+test('known Windows launcher creation failure rolls back only its own launch', { skip: process.platform !== 'win32' }, async () => {
+  const id = crypto.randomUUID(), directory = workspace();
+  assert(acquireWorkspaceLease(id, directory));
+  const proof = workspaceWindowsJob(id)!;
+  let started = false;
+  const result = await runManagedProcess(process.execPath, ['-e', 'process.exit(0)'], {
+    cwd: path.join(directory, 'missing'), windowsJob: proof, onSpawn: () => { started = true; }
+  });
+  assert(!started);
+  assert.match(result.error ?? '', /^SPAWN_FAILED/);
+  assert(result.stopped);
+  releaseWorkspaceLease(id);
+  assert(acquireWorkspaceLease('next-' + id, directory));
+  releaseWorkspaceLease('next-' + id);
+});
+
+test('guard cleanup retries transient errors and recovers a persistent refusal without losing the committed lease', async t => {
+  const isolated = workspace(), directory = workspace(), guard = path.join(isolated, '.gemini', 'antigravity-mcp-leases', 'guard');
+  process.env.ANTIGRAVITY_MCP_STATE_HOME = isolated;
+  const unlink = fs.unlinkSync;
+  let failures = 1;
+  t.mock.method(fs, 'unlinkSync', (file: fs.PathLike) => {
+    if (file === guard && failures-- > 0) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    unlink(file);
+  });
+  try {
+    assert(acquireWorkspaceLease('once', directory));
+    assert(!fs.existsSync(guard));
+    releaseWorkspaceLease('once');
+    failures = Infinity;
+    assert(acquireWorkspaceLease('persist', directory));
+    assert(fs.existsSync(workspaceLeaseReference('persist').file));
+    const doctor = await runDoctor({ cliPath: process.execPath, cliArgsPrefix: [cli], languageMode: () => 'FullLanguage' });
+    assert.equal(doctor.checks.find(c => c.name === 'stateDir')?.detail.errorCode, 'LEASE_COORDINATION_BUSY');
+    failures = 0;
+    releaseWorkspaceLease('persist');
+    assert(!fs.existsSync(guard));
+    assert(acquireWorkspaceLease('other', workspace()));
+    releaseWorkspaceLease('other');
+  } finally { process.env.ANTIGRAVITY_MCP_STATE_HOME = state; }
+});
+
+test('a guard cleanup retry cannot delete a replacement from another critical section', t => {
+  const directory = workspace(), id = crypto.randomUUID(), guard = path.join(workspaceLeaseDirectory(), 'guard');
+  const successor = { ownerPid: process.pid, ownerCreatedAt: requireSelfIdentity(), token: crypto.randomUUID() };
+  const unlink = fs.unlinkSync;
+  let replaced = false;
+  t.mock.method(fs, 'unlinkSync', (target: fs.PathLike) => {
+    if (target === guard && !replaced) {
+      replaced = true;
+      fs.writeFileSync(guard, JSON.stringify(successor));
+      throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    }
+    unlink(target);
+  });
+  try {
+    assert(acquireWorkspaceLease(id, directory));
+    assert.equal(JSON.parse(fs.readFileSync(guard, 'utf8')).token, successor.token);
+  } finally { if (fs.existsSync(guard)) unlink(guard); releaseWorkspaceLease(id); }
+});
+
+test('an old Windows launch failure cannot disarm a later lease generation', { skip: process.platform !== 'win32' }, () => {
+  const directory = workspace(), id = crypto.randomUUID();
+  assert(acquireWorkspaceLease(id, directory));
+  const proof = workspaceWindowsJob(id)!;
+  const failed = proof.beforeLaunch();
+  try {
+    updateLeaseChild(id, process.pid, true, requireSelfIdentity());
+    assert.throws(failed, /WORKSPACE_LEASE_GENERATION_CHANGED/);
+    assert.throws(() => releaseWorkspaceLease(id), /PROCESS_TERMINATION_UNCONFIRMED/);
+  } finally {
+    updateLeaseChild(id, process.pid, false);
+    fs.writeFileSync(proof.file, proof.token);
+    releaseWorkspaceLease(id);
+  }
+});
+
+test('dead worker lease failures wake waiters, keep the specific diagnosis and never send a dead worker a cancel request', async () => {
+  const id = crypto.randomUUID(), directory = workspace(), token = crypto.randomUUID();
+  fs.mkdirSync(workspaceLeaseDirectory(), { recursive: true });
+  const file = path.join(workspaceLeaseDirectory(), token + '.json');
+  new TaskTracker().create({ taskId: id, workspaceDir: directory });
+  const record = readTask(id)!;
+  record.lease = { file, token };
+  saveTask(record);
+  const wait = waitForTask(taskTracker.get(id)!, { prompt: 'observe', workspaceDir: directory, requestWaitTimeoutMs: 2000 });
+  try {
+    fs.writeFileSync(file, '{');
+    record.workerPid = record.ownerPid = 2147483647;
+    saveTask(record);
+    const result = await wait;
+    assert.equal(result.errorCode, 'LEASE_RECORD_INVALID');
+    assert.equal(result.currentPhase, 'STOPPING');
+    assert.equal(readTask(id)!.result.errorCode, result.errorCode);
+    assert.equal((await taskTracker.cancel(id))?.result.errorCode, result.errorCode);
+    assert(!fs.existsSync(taskFile(id, 'cancel')));
+    assert(!taskTracker['watchers'].has(id));
+    assert.throws(() => acquireWorkspaceLease('must-not-skip', directory), /LEASE_RECORD_INVALID/);
+  } finally { fs.unlinkSync(file); }
+  assert.equal(taskTracker.get(id)?.result.errorCode, 'WORKER_INTERRUPTED');
+});
+
+test('dead worker recovery handles case aliases and temporary release failures', async t => {
+  const id = crypto.randomUUID(), directory = workspace(), token = crypto.randomUUID();
+  fs.mkdirSync(workspaceLeaseDirectory(), { recursive: true });
+  const file = path.join(workspaceLeaseDirectory(), token + '.json');
+  new TaskTracker().create({ taskId: id, workspaceDir: directory });
+  const record = readTask(id)!;
+  record.workerPid = record.ownerPid = 2147483647;
+  record.lease = { file, token };
+  saveTask(record);
+  fs.writeFileSync(file, JSON.stringify({ token, taskId: id, ownerPid: record.workerPid, workspace: directory, children: [], windowsJob: 'unstarted' }));
+  const unlink = fs.unlinkSync;
+  let blocked = true;
+  t.mock.method(fs, 'unlinkSync', (target: fs.PathLike) => {
+    if (path.resolve(String(target)).toLowerCase() === file.toLowerCase() && blocked) throw new Error('EIO');
+    unlink(target);
+  });
+  if (process.platform === 'win32') process.env.ANTIGRAVITY_MCP_STATE_HOME = state.toUpperCase();
+  try {
+    assert.equal(taskTracker.get(id)?.result.errorCode, 'LEASE_RELEASE_FAILED');
+    assert(fs.existsSync(file));
+    blocked = false;
+    assert.equal((await taskTracker.cancel(id))?.result.errorCode, 'WORKER_INTERRUPTED');
+    assert(!fs.existsSync(file));
+  } finally { process.env.ANTIGRAVITY_MCP_STATE_HOME = state; }
 });
 
 test('ordinary submission reports unavailable hard links before any model starts', async t => {

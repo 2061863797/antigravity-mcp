@@ -29,6 +29,20 @@ test('synchronous waits repeat the current stage as monotonic heartbeat progress
   assert.equal(notes.length, count, 'heartbeats stop once the wait settles');
 });
 
+test('a stalled progress recipient cannot hold up launch or delivery of the final result', async () => {
+  let unblock!: () => void, calls = 0;
+  const gate = new Promise<void>(resolve => { unblock = resolve; });
+  const execution = executeAgy({ prompt: 'FIXTURE:{}', workspaceDir: workspace('blocked'),
+    cliPath: process.execPath, cliArgsPrefix: [cli], progressHeartbeatMs: 100,
+    onProgress: async () => { calls++; await gate; } });
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const result = await Promise.race([execution, new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), 12000); })]);
+    assert.equal(result?.status, 'SUCCESS');
+    assert.equal(calls, 1);
+  } finally { clearTimeout(timer); unblock(); await execution; }
+});
+
 test('asynchronous submissions send no heartbeat', async () => {
   const notes: string[] = [];
   const started = await executeAgy({ prompt: 'FIXTURE:' + JSON.stringify({ delay: 800 }), workspaceDir: workspace('async'), asyncMode: true,

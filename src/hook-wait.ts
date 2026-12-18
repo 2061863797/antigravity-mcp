@@ -53,7 +53,12 @@ export async function decideWake(payload: unknown, options: { timeoutMs?: number
   const id = started.taskId, pollMs = options.pollMs ?? 1000, end = Date.now() + (options.timeoutMs ?? DEFAULT_WAIT_MS);
   const who = typeof input.agent_type === 'string' && input.agent_type ? `（由子 agent ${input.agent_type} 启动）` : '';
   let task = taskTracker.get(id);
-  while (task && task.result.status === 'RUNNING' && Date.now() < end) { await sleep(pollMs); task = taskTracker.get(id); }
+  while (task && task.result.status === 'RUNNING' && Date.now() < end) {
+    if (task.result.currentPhase === 'STOPPING' && task.result.errorCode) {
+      return { exitCode: 2, message: `Antigravity 任务 ${id}${who} 需要处理：${describe(task.result)}。请用 antigravity_status 查询，不要重复提交。` };
+    }
+    await sleep(pollMs); task = taskTracker.get(id);
+  }
   if (!task) return { exitCode: 0 };
   if (task.result.status === 'RUNNING') {
     return { exitCode: 2, message: `Antigravity 任务 ${id}${who} 等待 ${Math.round((options.timeoutMs ?? DEFAULT_WAIT_MS) / 60000)} 分钟后仍在运行，`

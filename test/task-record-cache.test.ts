@@ -7,7 +7,7 @@ import path from 'node:path';
 const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'agy-record-cache-'));
 process.env.ANTIGRAVITY_MCP_STATE_HOME = root;
 const { TaskTracker } = await import('../src/utils/task-tracker.js');
-const { taskFile, pruneTasks } = await import('../src/utils/task-store.js');
+const { taskFile, pruneTasks, readTask, saveTask, partialFile } = await import('../src/utils/task-store.js');
 test.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
 test('remote task records are re-parsed only after the file changes', t => {
@@ -27,6 +27,39 @@ test('remote task records are re-parsed only after the file changes', t => {
   assert.equal(observer.get('task_cache_probe')!.result.activeTool, 'view_file'); assert.equal(reads, 2);
   fs.unlinkSync(file);
   assert.equal(observer.get('task_cache_probe'), undefined);
+});
+
+test('reconnecting after failed final writes and worker exit recovers the verified outcome, including a CLI failure', async t => {
+  const rename = fs.renameSync;
+  let blocked = true;
+  t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+    if (blocked && String(to).endsWith('.task.json') && JSON.parse(fs.readFileSync(from, 'utf8')).result.status !== 'RUNNING')
+      throw new Error('EIO: terminal record unavailable');
+    rename(from, to);
+  });
+  for (const status of ['SUCCESS', 'ERROR'] as const) {
+    const id = 'recover_' + status, owner = new TaskTracker();
+    const task = owner.create({ taskId: id, workspaceDir: root, response: 'original', cliStatus: 'SUCCESS', usage: { tokens: 17 } });
+    fs.writeFileSync(partialFile(id), 'still available');
+    blocked = true;
+    const errorCode = status === 'ERROR' ? 'READONLY_VIOLATION' : null;
+    owner.completeExecution(task, { status, executionStatus: errorCode ?? status, errorCode });
+    assert.equal((await owner.cancel(id))?.result.errorCode, 'TASK_SAVE_FAILED');
+    assert.equal(fs.readFileSync(partialFile(id), 'utf8'), 'still available');
+    const stored = readTask(id)!;
+    assert.equal(stored.result.status, 'RUNNING');
+    stored.workerPid = stored.ownerPid = 2147483647;
+    saveTask(stored);
+    blocked = false;
+    const restored = new TaskTracker().get(id)!.result;
+    assert.equal(restored.status, status);
+    assert.equal(restored.errorCode, errorCode);
+    assert.equal(restored.response, 'original');
+    assert.deepEqual(restored.usage, { tokens: 17 });
+    assert.equal(fs.existsSync(partialFile(id)), status === 'ERROR');
+    assert.equal(readTask(id)!.pendingOutcome, undefined);
+    fs.unlinkSync(taskFile(id));
+  }
 });
 
 test('history cleanup does not parse records when the total cannot exceed the retention limit', t => {

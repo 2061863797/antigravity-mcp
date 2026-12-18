@@ -1,4 +1,4 @@
-# Antigravity MCP 插件 2.1.2
+# Antigravity MCP 插件 2.1.3
 
 同时适用于 **Codex** 和 **Claude Code** 的本地插件，包含：
 
@@ -12,7 +12,7 @@
 
 1. 安装 Node.js 20 或更高版本，确认 `node --version` 能正常输出。
 2. 安装并登录 agy，确认 `agy --version` 能正常输出（参见 [agy 官方文档](https://antigravity.google/docs/cli/headless/)）。
-3. 把 ZIP 解压到一个**长期保留**的目录，例如 `C:\Tools\antigravity-mcp-plugin-2.1.2`。
+3. 把 ZIP 解压到一个**长期保留**的目录，例如 `C:\Tools\antigravity-mcp-plugin-2.1.3`。
 
    客户端会从这个目录加载插件，安装后不要移动或删除它。解压后，目录里应该直接能看到 `install.ps1`、`plugins`、`.agents`、`.claude-plugin`。
 
