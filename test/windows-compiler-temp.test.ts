@@ -28,6 +28,19 @@ test('Windows Job launcher compiles with Unicode temporary paths and preserves t
     assert.equal(result.error, undefined);
     assert.deepEqual(JSON.parse(result.stdout), { temp: directory, tmp: directory, cwd: directory });
     for (const key of keys) assert.equal(process.env[key], directory);
+
+    // MCP 客户端可能同时替换 TEMP 和 USERPROFILE，但保留独立的 LOCALAPPDATA。
+    fs.mkdirSync(path.join(directory, 'AppData', 'Local'), { recursive: true });
+    const local = fs.mkdtempSync(path.join(temporaryRoot, 'agy-local-'));
+    t.after(() => {
+      assert.equal(fs.realpathSync.native(local), local);
+      fs.rmSync(local, { recursive: true, force: true });
+    });
+    fs.mkdirSync(path.join(local, 'Temp'));
+    const env = { USERPROFILE: directory, LOCALAPPDATA: local };
+    const isolated = await runManagedProcess(process.execPath, ['-e', command], { cwd: directory, env, timeoutMs: 15000 });
+    assert.equal(isolated.exitCode, 0, JSON.stringify(isolated));
+    assert.deepEqual(JSON.parse(isolated.stdout), { temp: directory, tmp: directory, cwd: directory });
   } finally {
     for (let index = 0; index < keys.length; index++) {
       if (previous[index] === undefined) delete process.env[keys[index]];

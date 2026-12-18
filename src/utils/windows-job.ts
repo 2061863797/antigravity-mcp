@@ -163,11 +163,17 @@ $compilerTemp = [IO.Path]::GetTempPath()
 $encoding = [Text.Encoding]::Default
 # The legacy Windows PowerShell compiler requires an ANSI-compatible temporary path.
 if ($encoding.GetString($encoding.GetBytes($compilerTemp)) -cne $compilerTemp) {
-    $localData = [Environment]::GetFolderPath('LocalApplicationData')
-    if ([string]::IsNullOrEmpty($localData)) { throw 'Windows PowerShell compiler temporary directory is unavailable' }
-    $compilerTemp = [IO.Path]::Combine($localData, 'Temp')
-    if ($encoding.GetString($encoding.GetBytes($compilerTemp)) -cne $compilerTemp) { throw 'Windows PowerShell compiler requires an ANSI-compatible temporary directory; set TEMP and TMP to a writable compatible path' }
-    [void][IO.Directory]::CreateDirectory($compilerTemp)
+    # An isolated USERPROFILE can redirect the known folder while LOCALAPPDATA stays usable.
+    $compilerTemp = $null
+    foreach ($localData in @([Environment]::GetFolderPath('LocalApplicationData'), $env:LOCALAPPDATA)) {
+        if (![IO.Path]::IsPathRooted($localData)) { continue }
+        $candidate = [IO.Path]::Combine($localData, 'Temp')
+        if ($encoding.GetString($encoding.GetBytes($candidate)) -cne $candidate) { continue }
+        [void][IO.Directory]::CreateDirectory($candidate)
+        $compilerTemp = $candidate
+        break
+    }
+    if (!$compilerTemp) { throw 'Windows PowerShell compiler requires an ANSI-compatible temporary directory; set TEMP and TMP to a writable compatible path' }
 }
 try {
     [Environment]::SetEnvironmentVariable('TEMP', $compilerTemp, [EnvironmentVariableTarget]::Process)

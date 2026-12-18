@@ -51,6 +51,24 @@ test('an interrupted initial write cannot leave a partial guard or lease blockin
   }
 });
 
+test('a slow first guard publication still checks a stale owner before giving up', t => {
+  const guard = path.join(workspaceLeaseDirectory(), 'guard'), directory = workspace();
+  fs.mkdirSync(path.dirname(guard), { recursive: true });
+  fs.writeFileSync(guard, '2147483647', { flag: 'wx' });
+  const link = fs.linkSync, now = Date.now;
+  let delay = 0;
+  t.mock.method(Date, 'now', () => now() + delay);
+  t.mock.method(fs, 'linkSync', (from: fs.PathLike, to: fs.PathLike) => {
+    if (to === guard) delay = 300;
+    link(from, to);
+  });
+  try {
+    assert(acquireWorkspaceLease('slow_disk', directory));
+    releaseWorkspaceLease('slow_disk');
+    assert(!fs.existsSync(guard));
+  } finally { fs.rmSync(guard, { force: true }); }
+});
+
 test('a late guard recovery cannot remove the next live owner', t => {
   const leases = path.join(state, '.gemini', 'antigravity-mcp-leases'), guard = path.join(leases, 'guard');
   const exited = 2147483647, current = JSON.stringify({ ownerPid: process.pid });

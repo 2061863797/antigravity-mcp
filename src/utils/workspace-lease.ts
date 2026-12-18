@@ -108,7 +108,8 @@ function coordinate<T>(action: () => T): T {
   const file = path.join(root(), 'guard');
   const until = Date.now() + 120;
   for (let attempt = 0; attempt < 5; attempt++) {
-    const repair = (attempt === 1 || attempt === 2) && Date.now() < until;
+    // 首次落盘可能已经用完等待预算，仍须至少核对一次占用者的身份。
+    const repair = attempt === 1 || (attempt === 2 && Date.now() < until);
     const value = attemptGuard(file, owner, action, repair);
     if (value !== busy) return value;
     // A stale-guard identity check can finish after the budget; still allow one cheap retry.
